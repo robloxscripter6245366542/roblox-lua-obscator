@@ -19,7 +19,7 @@ local WHITE = Color3.new(1, 1, 1)
 -- set to true to also give every player a red "c00lkidd" character highlight
 local playerEffects = true
 
-local FACE_ID = 0 -- c00lkidd logo image (set to your decal upload; 0 = glass ring)
+local FACE_ID = 158118263 -- c00lkidd face logo (set to 0 for a plain glass ring)
 
 -- glassy palette
 local BG      = Color3.fromRGB(18, 18, 26)

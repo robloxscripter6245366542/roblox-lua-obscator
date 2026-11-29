@@ -4,16 +4,20 @@
 -- local to the player who clicks it. Set the asset IDs below to your own
 -- uploads (0 = that button still toggles but shows nothing).
 
-local DECAL_ID = 0 -- c00lkidd face decal (skybox, decal spam, particles, jumpscare)
-local MUSIC_ID = 0 -- skeleton music
+local DECAL_ID = 158118263 -- c00lkidd face (skybox, decal spam, particles, jumpscare, logo)
+local MUSIC_ID = 142930454 -- the koopkid song ("team c00lkidd" theme)
 local SCREAM_ID = 0 -- c00lkidd scream (Script tab)
 local THUNDER_ID = 0 -- thunder clap (Script tab)
 
--- REALM: the "koopkid realm" is loaded with loadstring (not require). Paste the
--- raw URL of the realm script here. It brings its own images; the koopkid song
--- below plays alongside it so the realm always has the same song.
-local REALM_URL = "" -- e.g. "https://raw.githubusercontent.com/you/realm/main/realm.lua"
-local REALM_SONG_ID = 0 -- the koopkid song that plays with the realm (0 = use MUSIC_ID)
+-- REALM ("koopkid realm"): a one-click takeover that puts the c00lkidd face
+-- on the whole place (skybox + every part) and plays the same koopkid song.
+-- The realm code is built in (copied from the classic c00lkidd script) so it
+-- works on its own. If you'd rather load an external realm with the loadstring
+-- style, set REALM_URL below and it is loaded too.
+local REALM_DECAL_ID = 158118263 -- the face image the realm plasters everywhere
+local REALM_SONG_ID = 142930454 -- the koopkid song the realm plays (0 = use MUSIC_ID)
+local REALM_DECAL_LIMIT = 1000 -- max parts decaled (anti-freeze cap; 0 = no cap)
+local REALM_URL = "" -- optional: raw URL of an extra realm script to loadstring
 
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
@@ -56,6 +60,7 @@ local saved = {
     Ambient = Lighting.Ambient,
     OutdoorAmbient = Lighting.OutdoorAmbient,
     ClockTime = Lighting.ClockTime,
+    FogStart = Lighting.FogStart,
     FogEnd = Lighting.FogEnd,
     FogColor = Lighting.FogColor,
     Brightness = Lighting.Brightness,
@@ -100,6 +105,93 @@ local stoppers = {}
 -- toggled-on buttons show white borders, like the original
 local active = {}
 local actions = {}
+
+-- REALM ("koopkid realm"): the classic c00lkidd takeover, copied inline and
+-- fully reversible. Puts the face on the skybox + every part, cycles the fog,
+-- and plays the same koopkid song. If REALM_URL is set it is also loadstring'd.
+actions["Realm"] = {
+    on = function()
+        local tex = "rbxassetid://" .. REALM_DECAL_ID
+
+        -- the koopkid song (same track every time)
+        local songId = REALM_SONG_ID ~= 0 and REALM_SONG_ID or MUSIC_ID
+        local oldSong = SoundService:FindFirstChild("C00lRealmSong")
+        if oldSong then oldSong:Destroy() end
+        if songId ~= 0 then
+            local s = Instance.new("Sound")
+            s.Name = "C00lRealmSong"
+            s.SoundId = "rbxassetid://" .. songId
+            s.Looped = true
+            s.Volume = 5
+            s.Parent = SoundService
+            s:Play()
+        end
+
+        -- skybox: c00lkidd face on all six faces
+        local oldSky = Lighting:FindFirstChild("C00lRealmSky")
+        if oldSky then oldSky:Destroy() end
+        local sky = Instance.new("Sky")
+        sky.Name = "C00lRealmSky"
+        for _, f in ipairs({ "Bk", "Dn", "Ft", "Lf", "Rt", "Up" }) do
+            sky["Skybox" .. f] = tex
+        end
+        sky.Parent = Lighting
+
+        -- face decals on every part (capped + reversible, yields to avoid freeze)
+        task.spawn(function()
+            local count = 0
+            for _, part in ipairs(workspace:GetDescendants()) do
+                if REALM_DECAL_LIMIT > 0 and count >= REALM_DECAL_LIMIT then break end
+                if part:IsA("BasePart") and not Players:GetPlayerFromCharacter(part.Parent) then
+                    for _, face in ipairs(FACES) do
+                        local d = Instance.new("Decal")
+                        d.Name = "C00lRealmDecal"
+                        d.Face = face
+                        d.Texture = tex
+                        d.Parent = part
+                    end
+                    count += 1
+                    if count % 100 == 0 then task.wait() end
+                end
+            end
+        end)
+
+        -- classic cycling fog
+        Lighting.FogStart = 25
+        Lighting.FogEnd = 300
+        local stopFog = loop(function()
+            Lighting.FogColor = Color3.fromRGB(math.random(0, 255), math.random(0, 255), math.random(0, 255))
+        end, 0.5)
+
+        -- optional: also load an external realm the loadstring way
+        if REALM_URL ~= "" and type(loadstring) == "function" then
+            task.spawn(function()
+                local okGet, src = pcall(function() return game:HttpGet(REALM_URL, true) end)
+                if okGet and type(src) == "string" and src ~= "" then
+                    local chunk = loadstring(src)
+                    if chunk then pcall(chunk) end
+                end
+            end)
+        end
+
+        -- cleanup, run on toggle-off / Clear All
+        return function()
+            stopFog()
+            local snd = SoundService:FindFirstChild("C00lRealmSong")
+            if snd then snd:Destroy() end
+            local sk = Lighting:FindFirstChild("C00lRealmSky")
+            if sk then sk:Destroy() end
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if d.Name == "C00lRealmDecal" then d:Destroy() end
+            end
+        end
+    end,
+    off = function()
+        Lighting.FogStart = saved.FogStart
+        Lighting.FogEnd = saved.FogEnd
+        Lighting.FogColor = saved.FogColor
+    end,
+}
 
 actions["Skybox"] = {
     on = function()
@@ -438,58 +530,6 @@ actions["Unanchor All"] = {
 
 -- one-shot buttons
 local oneShots = {}
-
--- REALM: load the koopkid realm via loadstring (the realm brings its own
--- images) and always play the same koopkid song alongside it.
-oneShots["Realm"] = function()
-    local function notify(msg)
-        pcall(function()
-            game:GetService("StarterGui"):SetCore("SendNotification", {
-                Title = "c00lkidd Realm", Text = msg, Duration = 6,
-            })
-        end)
-    end
-
-    -- same koopkid song every time the realm loads
-    local songId = REALM_SONG_ID ~= 0 and REALM_SONG_ID or MUSIC_ID
-    local existing = SoundService:FindFirstChild("C00lRealmSong")
-    if existing then existing:Destroy() end
-    if songId ~= 0 then
-        local s = Instance.new("Sound")
-        s.Name = "C00lRealmSong"
-        s.SoundId = "rbxassetid://" .. songId
-        s.Looped = true
-        s.Volume = 1
-        s.Parent = SoundService
-        s:Play()
-    end
-
-    if REALM_URL == "" then
-        notify("Set REALM_URL at the top of the client to load the realm.")
-        return
-    end
-    if type(loadstring) ~= "function" then
-        notify("loadstring is not available here (needs an executor).")
-        return
-    end
-
-    task.spawn(function()
-        local okGet, src = pcall(function() return game:HttpGet(REALM_URL, true) end)
-        if not okGet or type(src) ~= "string" or src == "" then
-            notify("Could not download the realm (check REALM_URL).")
-            return
-        end
-        local chunk, compileErr = loadstring(src)
-        if not chunk then
-            notify("Realm failed to compile: " .. tostring(compileErr))
-            return
-        end
-        local okRun, runErr = pcall(chunk)
-        if not okRun then
-            notify("Realm errored: " .. tostring(runErr))
-        end
-    end)
-end
 
 oneShots["Reset"] = function()
     local _, h = character()
