@@ -1,6 +1,19 @@
 -- Anime Ball Hub - Auto Parry / Auto Spam  (WindUI)
 -- Requires: ReplicatedStorage.Framework.RemoteFunction ("SwordService","Block",{camLookY})
 -- Requires: workspace.Balls (folder of ball parts/models) and workspace[Player.Name].Highlight
+--
+-- Re-verified against a full game dump (PlaceId 14861721759, 2026-11-29). Every
+-- game contract this script depends on is unchanged from the previous version:
+--   * Block path  : SwordController -> framework SwordService.Block:Invoke(lookY)
+--   * Server hooks : BallController.Server.ChangeBallColor (invisible-ball target),
+--                    BallController.Server.HitEffect, SwordController.Server.BlockSuccess,
+--                    ClashController.Server.StartClash  -- all still present, same names
+--   * Ball data   : ball "Target" attribute + AssemblyLinearVelocity, under workspace.Balls
+--   * Controllers : BallController / SwordController / ClashController / MatchController /
+--                    MovementController all resolve via framework:Get(name)
+--   * Timing constants read back from the dump's bytecode match this file exactly:
+--                    ball hit radius = 8 (BallController), block duration = 0.6 and
+--                    parry cooldown = 0.3 (SwordController). No tuning change needed.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
