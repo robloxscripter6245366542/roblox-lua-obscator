@@ -9,6 +9,12 @@ local MUSIC_ID = 0 -- skeleton music
 local SCREAM_ID = 0 -- c00lkidd scream (Script tab)
 local THUNDER_ID = 0 -- thunder clap (Script tab)
 
+-- REALM: the "koopkid realm" is loaded with loadstring (not require). Paste the
+-- raw URL of the realm script here. It brings its own images; the koopkid song
+-- below plays alongside it so the realm always has the same song.
+local REALM_URL = "" -- e.g. "https://raw.githubusercontent.com/you/realm/main/realm.lua"
+local REALM_SONG_ID = 0 -- the koopkid song that plays with the realm (0 = use MUSIC_ID)
+
 local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
 local SoundService = game:GetService("SoundService")
@@ -433,6 +439,58 @@ actions["Unanchor All"] = {
 -- one-shot buttons
 local oneShots = {}
 
+-- REALM: load the koopkid realm via loadstring (the realm brings its own
+-- images) and always play the same koopkid song alongside it.
+oneShots["Realm"] = function()
+    local function notify(msg)
+        pcall(function()
+            game:GetService("StarterGui"):SetCore("SendNotification", {
+                Title = "c00lkidd Realm", Text = msg, Duration = 6,
+            })
+        end)
+    end
+
+    -- same koopkid song every time the realm loads
+    local songId = REALM_SONG_ID ~= 0 and REALM_SONG_ID or MUSIC_ID
+    local existing = SoundService:FindFirstChild("C00lRealmSong")
+    if existing then existing:Destroy() end
+    if songId ~= 0 then
+        local s = Instance.new("Sound")
+        s.Name = "C00lRealmSong"
+        s.SoundId = "rbxassetid://" .. songId
+        s.Looped = true
+        s.Volume = 1
+        s.Parent = SoundService
+        s:Play()
+    end
+
+    if REALM_URL == "" then
+        notify("Set REALM_URL at the top of the client to load the realm.")
+        return
+    end
+    if type(loadstring) ~= "function" then
+        notify("loadstring is not available here (needs an executor).")
+        return
+    end
+
+    task.spawn(function()
+        local okGet, src = pcall(function() return game:HttpGet(REALM_URL, true) end)
+        if not okGet or type(src) ~= "string" or src == "" then
+            notify("Could not download the realm (check REALM_URL).")
+            return
+        end
+        local chunk, compileErr = loadstring(src)
+        if not chunk then
+            notify("Realm failed to compile: " .. tostring(compileErr))
+            return
+        end
+        local okRun, runErr = pcall(chunk)
+        if not okRun then
+            notify("Realm errored: " .. tostring(runErr))
+        end
+    end)
+end
+
 oneShots["Reset"] = function()
     local _, h = character()
     if h then h.Health = 0 end
@@ -598,6 +656,9 @@ oneShots["Clear All"] = function()
             if b then toggle(b) break end
         end
     end
+    -- stop the realm's koopkid song too
+    local song = SoundService:FindFirstChild("C00lRealmSong")
+    if song then song:Destroy() end
 end
 
 -- character-bound effects are gone after respawn, so drop their state
