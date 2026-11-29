@@ -10,11 +10,16 @@
 -- StarterPlayer > StarterPlayerScripts as a LocalScript. It wires up
 -- dragging, close, tabs and every button by name.
 
+local Players = game:GetService("Players")
+
 local RED = Color3.fromRGB(255, 0, 0)
 local BLACK = Color3.new(0, 0, 0)
 local WHITE = Color3.new(1, 1, 1)
 
-local FACE_ID = 0 -- c00lkidd logo image (set to your decal upload; 0 = glass ring)
+-- set to true to also give every player a red "c00lkidd" character highlight
+local playerEffects = true
+
+local FACE_ID = 158118263 -- c00lkidd face logo (set to 0 for a plain glass ring)
 
 -- glassy palette
 local BG      = Color3.fromRGB(18, 18, 26)
@@ -33,12 +38,13 @@ local PAGES = {
     {
         name = "World",
         items = {
-            "Skybox", "Decal Spam",
-            "Music", "Disco",
-            "Fog", "Night",
-            "Red Sky", "Fullbright",
-            "Gravity", "Rainbow",
-            "Fov", "Clear All",
+            "Realm", "Skybox",
+            "Decal Spam", "Music",
+            "Disco", "Fog",
+            "Night", "Red Sky",
+            "Fullbright", "Gravity",
+            "Rainbow", "Fov",
+            "Clear All",
         },
     },
     {
