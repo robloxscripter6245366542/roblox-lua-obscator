@@ -1,15 +1,20 @@
 --[[
-    Grading Card Highlighter v7
+    Grading Card Highlighter v8 — Pre-Click Guard
 
     GREEN  = Your sword  (BURN/pick these to grade up!)
     RED    = Joker/Clown (KEEP away - don't touch!)
     YELLOW = Unknown     (be careful)
 
     Pick the GREEN cards. Leave the RED clowns alone.
-    Anti-rig: continuously re-reads IsReal from the module every 0.6s
-    so when the game swaps cards, highlights update instantly.
+
+    Anti-rig v2:
+      - RenderStepped (every frame) watches AllCards.IsReal for swaps
+      - Click guard intercepts card clicks and re-verifies before allowing
+      - If the game swapped a card right before your click, it BLOCKS the click
+        and flashes a "RIGGED!" warning so you don't lose your sword
 
     _G.GradeRescan()   force rescan
+    _G.GradeGuard      true/false to toggle click guard (default on)
 ]]
 
 local Players = game:GetService("Players")
@@ -23,6 +28,7 @@ local playerGui = player:WaitForChild("PlayerGui")
 local JOKER_COLOR = Color3.fromRGB(220, 40, 40)
 local SWORD_COLOR = Color3.fromRGB(30, 220, 80)
 local UNKNOWN_COLOR = Color3.fromRGB(255, 200, 0)
+local RIGGED_COLOR = Color3.fromRGB(255, 80, 0)
 local PANEL_BG = Color3.fromRGB(18, 18, 24)
 local PANEL_ACCENT = Color3.fromRGB(30, 30, 42)
 local CARD_BACK_ASSET = "rbxassetid://15282838809"
@@ -37,8 +43,14 @@ local gradeModuleData = nil
 local panelGui = nil
 local swordCountLabel, jokerCountLabel, unknownCountLabel, statusLabel, statusDot
 local lastCardCount = 0
-local cardStates = {} -- tracks {part -> isReal} to detect swaps
+local cardStates = {} -- {part -> isReal} to detect swaps
 local swapCount = 0
+local guardBlockCount = 0
+local renderConn = nil -- RenderStepped connection for frame-by-frame polling
+local guardedButtons = {} -- {button -> {origConnections, cardInfo}} for click guard
+local isGradingActive = false
+
+_G.GradeGuard = true -- toggle click guard on/off
 
 ----------------------------------------------------------------------
 -- Panel GUI
@@ -60,8 +72,8 @@ local function createPanel()
 
     local frame = Instance.new("Frame")
     frame.Name = "Panel"
-    frame.Size = UDim2.new(0, 155, 0, 195)
-    frame.Position = UDim2.new(1, 20, 0.5, -98)
+    frame.Size = UDim2.new(0, 155, 0, 220)
+    frame.Position = UDim2.new(1, 20, 0.5, -110)
     frame.BackgroundColor3 = PANEL_BG
     frame.BackgroundTransparency = 0.06
     frame.BorderSizePixel = 0
@@ -174,6 +186,29 @@ local function createPanel()
     jokerCountLabel = row(frame, 96, JOKER_COLOR, "\xF0\x9F\xA4\xA1", "Clowns")
     unknownCountLabel = row(frame, 124, UNKNOWN_COLOR, "\xE2\x9D\x93", "Unknown")
 
+    local guardRow = Instance.new("Frame", frame)
+    guardRow.Size = UDim2.new(1, -16, 0, 18)
+    guardRow.Position = UDim2.new(0, 8, 0, 155)
+    guardRow.BackgroundTransparency = 1
+
+    local shieldIcon = Instance.new("TextLabel", guardRow)
+    shieldIcon.Size = UDim2.new(0, 16, 1, 0)
+    shieldIcon.BackgroundTransparency = 1
+    shieldIcon.Text = "\xF0\x9F\x9B\xA1"
+    shieldIcon.TextSize = 11
+    shieldIcon.Font = Enum.Font.Gotham
+
+    local guardLabel = Instance.new("TextLabel", guardRow)
+    guardLabel.Name = "_GuardLabel"
+    guardLabel.Size = UDim2.new(1, -18, 1, 0)
+    guardLabel.Position = UDim2.new(0, 18, 0, 0)
+    guardLabel.BackgroundTransparency = 1
+    guardLabel.Text = "Guard: ON"
+    guardLabel.TextColor3 = SWORD_COLOR
+    guardLabel.TextSize = 10
+    guardLabel.Font = Enum.Font.GothamBold
+    guardLabel.TextXAlignment = Enum.TextXAlignment.Left
+
     local tip = Instance.new("TextLabel", frame)
     tip.Size = UDim2.new(1, -16, 0, 22)
     tip.Position = UDim2.new(0, 8, 1, -26)
@@ -211,7 +246,7 @@ local function createPanel()
     gui.Parent = playerGui
     panelGui = gui
     TweenService:Create(frame, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
-        Position = UDim2.new(1, -165, 0.5, -98)
+        Position = UDim2.new(1, -165, 0.5, -110)
     }):Play()
 end
 
@@ -223,6 +258,20 @@ local function updatePanel(swords, jokers, unknowns, status)
     if statusLabel then statusLabel.Text = status end
     if statusDot then
         statusDot.BackgroundColor3 = (swords + jokers > 0) and SWORD_COLOR or Color3.fromRGB(100, 100, 100)
+    end
+    if panelGui then
+        local guardLabel = panelGui:FindFirstChild("_GuardLabel", true)
+        if guardLabel then
+            if _G.GradeGuard then
+                guardLabel.Text = guardBlockCount > 0
+                    and ("Guard: ON (blocked " .. guardBlockCount .. ")")
+                    or "Guard: ON"
+                guardLabel.TextColor3 = SWORD_COLOR
+            else
+                guardLabel.Text = "Guard: OFF"
+                guardLabel.TextColor3 = JOKER_COLOR
+            end
+        end
     end
 end
 
@@ -244,6 +293,252 @@ end
 local function track(conn) table.insert(activeConnections, conn) return conn end
 
 ----------------------------------------------------------------------
+-- Flash warning on a card when guard blocks a click
+----------------------------------------------------------------------
+local function flashRigWarning(part, guiBtn)
+    local function flashOnPart(p)
+        if not p or not p:IsA("BasePart") or not p.Parent then return end
+        local hl = Instance.new("Highlight")
+        hl.Name = "_GHRig"
+        hl.FillColor = RIGGED_COLOR
+        hl.FillTransparency = 0
+        hl.OutlineColor = Color3.new(1, 1, 1)
+        hl.OutlineTransparency = 0
+        hl.Adornee = p
+        hl.Parent = p
+
+        local bb = Instance.new("BillboardGui")
+        bb.Name = "_GHRigBB"
+        bb.Size = UDim2.new(0, 140, 0, 36)
+        bb.StudsOffset = Vector3.new(0, 3.5, 0)
+        bb.AlwaysOnTop = true
+        bb.Adornee = p
+        bb.Parent = p
+
+        local lbl = Instance.new("TextLabel", bb)
+        lbl.Size = UDim2.new(1, 0, 1, 0)
+        lbl.BackgroundColor3 = RIGGED_COLOR
+        lbl.BackgroundTransparency = 0
+        lbl.TextColor3 = Color3.new(1, 1, 1)
+        lbl.TextScaled = true
+        lbl.Font = Enum.Font.GothamBold
+        lbl.Text = "\xE2\x9A\xA0 RIGGED! BLOCKED!"
+        Instance.new("UICorner", lbl).CornerRadius = UDim.new(0, 8)
+
+        task.delay(1.5, function()
+            pcall(function() hl:Destroy() end)
+            pcall(function() bb:Destroy() end)
+        end)
+    end
+
+    local function flashOnGui(g)
+        if not g or not g:IsA("GuiObject") or not g.Parent then return end
+        local warn = Instance.new("TextLabel")
+        warn.Name = "_GHRigWarn"
+        warn.Size = UDim2.new(1, 10, 0, 28)
+        warn.AnchorPoint = Vector2.new(0.5, 1)
+        warn.Position = UDim2.new(0.5, 0, 0, -5)
+        warn.BackgroundColor3 = RIGGED_COLOR
+        warn.BackgroundTransparency = 0
+        warn.TextColor3 = Color3.new(1, 1, 1)
+        warn.TextScaled = true
+        warn.Font = Enum.Font.GothamBold
+        warn.Text = "\xE2\x9A\xA0 RIGGED! BLOCKED!"
+        warn.ZIndex = g.ZIndex + 20
+        warn.Parent = g
+        Instance.new("UICorner", warn).CornerRadius = UDim.new(0, 6)
+
+        task.delay(1.5, function()
+            pcall(function() warn:Destroy() end)
+        end)
+    end
+
+    if part then flashOnPart(part) end
+    if guiBtn then flashOnGui(guiBtn) end
+end
+
+----------------------------------------------------------------------
+-- Click guard: intercept card clicks and verify IsReal at click time
+----------------------------------------------------------------------
+local function findCardInfoForButton(btn)
+    if not gradeModuleData or not gradeModuleData.AllCards then return nil end
+    for _, info in ipairs(gradeModuleData.AllCards) do
+        if type(info) ~= "table" then continue end
+        -- Match by ButtonClass
+        local bc = info.ButtonClass
+        if bc and type(bc) == "table" then
+            local obj = bc.Object or bc.Button or bc.Frame
+            if obj == btn then return info end
+        end
+        -- Match by CardPart (for 3D cards, button might be in BackGui)
+        local cp = info.CardPart
+        if cp and typeof(cp) == "Instance" then
+            if btn:IsDescendantOf(cp) then return info end
+            -- Check GUIFolder SurfaceGuis
+            local guiFolder = findGUIFolder()
+            if guiFolder then
+                for _, gui in ipairs(guiFolder:GetDescendants()) do
+                    if gui:IsA("SurfaceGui") and gui.Adornee == cp then
+                        if btn:IsDescendantOf(gui) then return info end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function installClickGuard(btn, cardInfo)
+    if not btn or not typeof(btn) == "Instance" then return end
+    if guardedButtons[btn] then return end
+
+    -- Method 1: getconnections (best — intercept and gate clicks)
+    local hasGetConnections = pcall(function() return type(getconnections) == "function" end)
+    if hasGetConnections and type(getconnections) == "function" then
+        local signal = nil
+        if btn:IsA("GuiButton") then
+            signal = btn.MouseButton1Click
+        end
+        if not signal then return end
+
+        local ok, conns = pcall(getconnections, signal)
+        if not ok or not conns then return end
+
+        local origFunctions = {}
+        for _, conn in ipairs(conns) do
+            if conn.Function then
+                table.insert(origFunctions, conn.Function)
+                pcall(function() conn:Disable() end)
+            end
+        end
+
+        if #origFunctions == 0 then return end
+
+        guardedButtons[btn] = {origFunctions = origFunctions, cardInfo = cardInfo}
+
+        local guardConn = signal:Connect(function()
+            if not _G.GradeGuard then
+                for _, fn in ipairs(origFunctions) do
+                    pcall(fn)
+                end
+                return
+            end
+
+            -- Re-read IsReal RIGHT NOW at click time
+            local info = cardInfo
+            if gradeModuleData and gradeModuleData.AllCards then
+                for _, ci in ipairs(gradeModuleData.AllCards) do
+                    if type(ci) == "table" then
+                        local bc = ci.ButtonClass
+                        if bc and type(bc) == "table" then
+                            local obj = bc.Object or bc.Button or bc.Frame
+                            if obj == btn then info = ci; break end
+                        end
+                    end
+                end
+            end
+
+            if info and info.IsReal == true then
+                -- This is YOUR SWORD — block the click!
+                guardBlockCount = guardBlockCount + 1
+                print(("[GradeHelper] GUARD BLOCKED click on sword card! (block #%d)"):format(guardBlockCount))
+                flashRigWarning(info.CardPart, btn)
+                -- Re-scan to update highlights
+                task.defer(function() scanAndHighlight() end)
+                return
+            end
+
+            -- Safe to click — it's a joker
+            for _, fn in ipairs(origFunctions) do
+                pcall(fn)
+            end
+        end)
+        track(guardConn)
+        return
+    end
+
+    -- Method 2: overlay guard (works without getconnections)
+    if btn:IsA("GuiButton") then
+        local overlay = Instance.new("TextButton")
+        overlay.Name = "_GHGuard"
+        overlay.Size = UDim2.new(1, 0, 1, 0)
+        overlay.BackgroundTransparency = 1
+        overlay.Text = ""
+        overlay.ZIndex = btn.ZIndex + 50
+        overlay.Parent = btn
+        table.insert(activeHighlights, overlay)
+
+        guardedButtons[btn] = {overlay = overlay, cardInfo = cardInfo}
+
+        local guardConn = overlay.MouseButton1Click:Connect(function()
+            if not _G.GradeGuard then
+                -- Let click through
+                overlay.Active = false
+                task.delay(0.1, function()
+                    if overlay and overlay.Parent then overlay.Active = true end
+                end)
+                return
+            end
+
+            -- Re-read IsReal RIGHT NOW
+            local info = cardInfo
+            if gradeModuleData and gradeModuleData.AllCards then
+                for _, ci in ipairs(gradeModuleData.AllCards) do
+                    if type(ci) == "table" then
+                        local bc = ci.ButtonClass
+                        if bc and type(bc) == "table" then
+                            local obj = bc.Object or bc.Button or bc.Frame
+                            if obj == btn then info = ci; break end
+                        end
+                    end
+                end
+            end
+
+            if info and info.IsReal == true then
+                -- Block!
+                guardBlockCount = guardBlockCount + 1
+                print(("[GradeHelper] GUARD BLOCKED click on sword card! (block #%d)"):format(guardBlockCount))
+                flashRigWarning(info.CardPart, btn)
+                task.defer(function() scanAndHighlight() end)
+                return
+            end
+
+            -- Safe — let click through to real button
+            overlay.Active = false
+            task.defer(function()
+                pcall(function()
+                    -- Fire the real button underneath
+                    if btn:IsA("GuiButton") then
+                        -- Brief disable to let the real button catch input
+                        task.wait()
+                        if overlay and overlay.Parent then overlay.Active = true end
+                    end
+                end)
+            end)
+        end)
+        track(guardConn)
+    end
+end
+
+local function clearGuards()
+    for btn, data in pairs(guardedButtons) do
+        -- Re-enable original connections if we disabled them
+        if data.origFunctions and type(getconnections) == "function" then
+            pcall(function()
+                local conns = getconnections(btn.MouseButton1Click)
+                for _, conn in ipairs(conns) do
+                    pcall(function() conn:Enable() end)
+                end
+            end)
+        end
+        if data.overlay and data.overlay.Parent then
+            pcall(function() data.overlay:Destroy() end)
+        end
+    end
+    guardedButtons = {}
+end
+
+----------------------------------------------------------------------
 -- ESP on 3D card parts
 ----------------------------------------------------------------------
 local function removeEsp3D(part)
@@ -256,8 +551,6 @@ end
 
 local function espCard3D(part, color, label, swapped)
     if not part or not part:IsA("BasePart") then return end
-
-    -- Remove old ESP so we can re-tag with new color if card swapped
     removeEsp3D(part)
 
     local hl = Instance.new("Highlight")
@@ -297,12 +590,12 @@ local function espCard3D(part, color, label, swapped)
         local warn = Instance.new("TextLabel", bb)
         warn.Size = UDim2.new(1, 0, 0, 14)
         warn.Position = UDim2.new(0, 0, 0, 28)
-        warn.BackgroundColor3 = Color3.fromRGB(255, 100, 0)
+        warn.BackgroundColor3 = RIGGED_COLOR
         warn.BackgroundTransparency = 0.1
         warn.TextColor3 = Color3.new(1, 1, 1)
         warn.TextScaled = true
         warn.Font = Enum.Font.GothamBold
-        warn.Text = "SWAPPED!"
+        warn.Text = "\xE2\x9A\xA0 SWAPPED!"
         Instance.new("UICorner", warn).CornerRadius = UDim.new(0, 4)
     end
 end
@@ -319,8 +612,6 @@ end
 
 local function espCardGui(guiObject, color, label, swapped)
     if not guiObject or not guiObject:IsA("GuiObject") then return end
-
-    -- Remove old ESP so we can re-tag with new color if card swapped
     removeEspGui(guiObject)
 
     local stroke = Instance.new("UIStroke")
@@ -357,12 +648,12 @@ local function espCardGui(guiObject, color, label, swapped)
         warn.Size = UDim2.new(0.9, 0, 0, 14)
         warn.AnchorPoint = Vector2.new(0.5, 1)
         warn.Position = UDim2.new(0.5, 0, 0, -25)
-        warn.BackgroundColor3 = Color3.fromRGB(255, 100, 0)
+        warn.BackgroundColor3 = RIGGED_COLOR
         warn.BackgroundTransparency = 0.1
         warn.TextColor3 = Color3.new(1, 1, 1)
         warn.TextScaled = true
         warn.Font = Enum.Font.GothamBold
-        warn.Text = "SWAPPED!"
+        warn.Text = "\xE2\x9A\xA0 SWAPPED!"
         warn.ZIndex = guiObject.ZIndex + 11
         warn.Parent = guiObject
         table.insert(activeHighlights, warn)
@@ -384,14 +675,8 @@ local function surfaceGuiHasSwordContent(gui)
     local isJoker = false
 
     for _, desc in ipairs(gui:GetDescendants()) do
-        if isJokerName(desc.Name) then
-            isJoker = true
-            break
-        end
-        if desc.Name == "JokerCardFrame" then
-            isJoker = true
-            break
-        end
+        if isJokerName(desc.Name) then isJoker = true; break end
+        if desc.Name == "JokerCardFrame" then isJoker = true; break end
         if desc:IsA("ViewportFrame") then
             hasViewport = true
             for _, child in ipairs(desc:GetDescendants()) do
@@ -412,13 +697,12 @@ local function surfaceGuiHasSwordContent(gui)
 end
 
 ----------------------------------------------------------------------
--- Find card parts: scan Camera, workspace, GUIFolder
+-- Find card parts
 ----------------------------------------------------------------------
 local function findCardPartsFromCamera()
     local parts = {}
     local cam = workspace.CurrentCamera
     if not cam then return parts end
-
     for _, desc in ipairs(cam:GetDescendants()) do
         if desc:IsA("BasePart") then
             table.insert(parts, desc)
@@ -430,71 +714,54 @@ end
 local function findGUIFolder()
     local folder = playerGui:FindFirstChild("GUIFolder")
     if folder then return folder end
-
     folder = workspace:FindFirstChild("GUIFolder")
     if folder then return folder end
-
     local cam = workspace.CurrentCamera
     if cam then
         folder = cam:FindFirstChild("GUIFolder")
         if folder then return folder end
     end
-
     for _, child in ipairs(playerGui:GetChildren()) do
         if child:IsA("Folder") and child.Name == "GUIFolder" then
             return child
         end
     end
-
     return nil
 end
 
 local function classifyCardPart(part, guiFolder)
-    -- Check GUIFolder SurfaceGuis adorned to this part
     if guiFolder then
         local hasFront = false
         local isSword = false
         local isJoker = false
-
         for _, gui in ipairs(guiFolder:GetDescendants()) do
             if gui:IsA("SurfaceGui") and gui.Adornee == part then
                 if gui.Name == "FrontGui" then
                     hasFront = true
-                    if surfaceGuiHasSwordContent(gui) then
-                        isSword = true
-                    end
-                    -- Check for joker content specifically
+                    if surfaceGuiHasSwordContent(gui) then isSword = true end
                     for _, desc in ipairs(gui:GetDescendants()) do
                         if isJokerName(desc.Name) or desc.Name == "JokerCardFrame" then
-                            isJoker = true
-                            break
+                            isJoker = true; break
                         end
                     end
                 end
             end
         end
-
         if hasFront then
             if isJoker then return false end
             return isSword
         end
     end
-
-    -- Fallback: check direct children
     local frontGui = part:FindFirstChild("FrontGui")
     if frontGui then
         for _, desc in ipairs(frontGui:GetDescendants()) do
-            if isJokerName(desc.Name) or desc.Name == "JokerCardFrame" then
-                return false
-            end
+            if isJokerName(desc.Name) or desc.Name == "JokerCardFrame" then return false end
         end
         if surfaceGuiHasSwordContent(frontGui) then return true end
         return false
     end
-
     local backGui = part:FindFirstChild("BackGui")
     if backGui and not frontGui then return nil end
-
     return nil
 end
 
@@ -504,7 +771,7 @@ end
 local function tryGetModuleCards()
     local allCards = nil
 
-    -- Method 1: getsenv on scripts inside GradePlayer
+    -- Method 1: getsenv
     pcall(function()
         if type(getsenv) ~= "function" then return end
         local gradeGui = playerGui:FindFirstChild("GradeGui")
@@ -531,7 +798,7 @@ local function tryGetModuleCards()
     end)
     if allCards then return allCards end
 
-    -- Method 2: getgc scan
+    -- Method 2: getgc
     pcall(function()
         if type(getgc) ~= "function" then return end
         for _, obj in ipairs(getgc(true)) do
@@ -547,7 +814,7 @@ local function tryGetModuleCards()
     end)
     if allCards then return allCards end
 
-    -- Method 3: getconnections + getupvalue on buttons
+    -- Method 3: getconnections + getupvalue
     pcall(function()
         if type(getconnections) ~= "function" then return end
         if type(getupvalue) ~= "function" then return end
@@ -615,7 +882,7 @@ local function tryGetModuleCards()
 end
 
 ----------------------------------------------------------------------
--- Apply ESP to a single card entry from AllCards (detects swaps)
+-- Apply ESP + install click guard per card entry
 ----------------------------------------------------------------------
 local function espFromAllCardsEntry(info)
     if type(info) ~= "table" then return nil end
@@ -623,14 +890,13 @@ local function espFromAllCardsEntry(info)
     local part = info.CardPart
     local tagged = false
 
-    -- Detect if card identity was swapped since last scan
     local swapped = false
     if part and typeof(part) == "Instance" then
         local prevState = cardStates[part]
         if prevState ~= nil and prevState ~= isReal then
             swapped = true
             swapCount = swapCount + 1
-            print(("[GradeHelper] SWAP DETECTED on card! Was %s, now %s"):format(
+            print(("[GradeHelper] SWAP DETECTED! Was %s, now %s"):format(
                 prevState and "sword" or "clown", isReal and "sword" or "clown"))
         end
         cardStates[part] = isReal
@@ -655,19 +921,22 @@ local function espFromAllCardsEntry(info)
                 espCardGui(guiBtn, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP", swapped)
             end
             tagged = true
+
+            -- Install click guard on this button
+            installClickGuard(guiBtn, info)
         end
     end
 
-    if tagged then
-        return isReal
-    end
+    if tagged then return isReal end
     return nil
 end
 
 ----------------------------------------------------------------------
--- Main scan
+-- Main scan (forward declaration for click guard reference)
 ----------------------------------------------------------------------
-local function scanAndHighlight()
+local scanAndHighlight
+
+scanAndHighlight = function()
     local now = os.clock()
     if now - lastScanTime < DEBOUNCE_TIME then return lastCardCount end
     lastScanTime = now
@@ -710,7 +979,7 @@ local function scanAndHighlight()
         end
     end
 
-    -- ===== Method 2: Scan Camera for 3D CardParts =====
+    -- ===== Method 2: Camera 3D CardParts =====
     if cardCount == 0 then
         local cameraParts = findCardPartsFromCamera()
         for _, part in ipairs(cameraParts) do
@@ -734,7 +1003,7 @@ local function scanAndHighlight()
         end
     end
 
-    -- ===== Method 3: Scan workspace root for CardParts =====
+    -- ===== Method 3: Workspace root =====
     if cardCount == 0 then
         for _, obj in ipairs(workspace:GetDescendants()) do
             if obj:IsA("BasePart") and not taggedParts[obj] then
@@ -759,21 +1028,18 @@ local function scanAndHighlight()
         end
     end
 
-    -- ===== Method 4: Use GUIFolder SurfaceGuis to find cards =====
+    -- ===== Method 4: GUIFolder SurfaceGuis =====
     if cardCount == 0 and guiFolder then
         local adornees = {}
         for _, gui in ipairs(guiFolder:GetDescendants()) do
             if gui:IsA("SurfaceGui") and gui.Adornee and gui.Adornee:IsA("BasePart") then
                 local part = gui.Adornee
                 if not taggedParts[part] then
-                    if not adornees[part] then
-                        adornees[part] = {}
-                    end
+                    if not adornees[part] then adornees[part] = {} end
                     table.insert(adornees[part], gui)
                 end
             end
         end
-
         for part, guis in pairs(adornees) do
             if not part.Parent then continue end
             local isSword = false
@@ -782,16 +1048,12 @@ local function scanAndHighlight()
                 if gui.Name == "FrontGui" then
                     for _, desc in ipairs(gui:GetDescendants()) do
                         if isJokerName(desc.Name) or desc.Name == "JokerCardFrame" then
-                            isJoker = true
-                            break
+                            isJoker = true; break
                         end
                     end
-                    if not isJoker and surfaceGuiHasSwordContent(gui) then
-                        isSword = true
-                    end
+                    if not isJoker and surfaceGuiHasSwordContent(gui) then isSword = true end
                 end
             end
-
             if isJoker then
                 espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
                 jokerCount = jokerCount + 1
@@ -807,7 +1069,7 @@ local function scanAndHighlight()
         end
     end
 
-    -- ===== Method 5: Scan GradeGui Holder for 2D card buttons =====
+    -- ===== Method 5: GradeGui Holder 2D buttons =====
     if cardCount == 0 then
         local gp = gradeGui:FindFirstChild("GradePlayer")
         local root = gp or gradeGui
@@ -828,15 +1090,13 @@ local function scanAndHighlight()
                             local foundJoker = false
                             for _, d in ipairs(card:GetDescendants()) do
                                 if isJokerName(d.Name) or d.Name == "JokerCardFrame" then
-                                    foundJoker = true
-                                    break
+                                    foundJoker = true; break
                                 end
                                 if d:IsA("ViewportFrame") then
                                     for _, c in ipairs(d:GetDescendants()) do
                                         if c:IsA("MeshPart") or c:IsA("Model")
                                             or c:IsA("UnionOperation") or c:IsA("SpecialMesh") then
-                                            hasModel = true
-                                            break
+                                            hasModel = true; break
                                         end
                                     end
                                 end
@@ -845,7 +1105,6 @@ local function scanAndHighlight()
                                 end
                                 if hasModel then break end
                             end
-
                             local target = card:FindFirstChildWhichIsA("ImageButton", true)
                                 or card:FindFirstChildWhichIsA("TextButton", true) or card
                             if foundJoker then
@@ -867,7 +1126,7 @@ local function scanAndHighlight()
         end
     end
 
-    -- ===== Method 6: Brute force - find card back asset anywhere in GradeGui =====
+    -- ===== Method 6: Brute force card back asset =====
     if cardCount == 0 then
         local gp = gradeGui:FindFirstChild("GradePlayer")
         local root = gp or gradeGui
@@ -879,14 +1138,12 @@ local function scanAndHighlight()
                     local foundJoker = false
                     for _, d in ipairs(card:GetDescendants()) do
                         if isJokerName(d.Name) or d.Name == "JokerCardFrame" then
-                            foundJoker = true
-                            break
+                            foundJoker = true; break
                         end
                         if d:IsA("ViewportFrame") then
                             for _, c in ipairs(d:GetChildren()) do
                                 if c:IsA("MeshPart") or c:IsA("Model") or c:IsA("Camera") then
-                                    hasModel = true
-                                    break
+                                    hasModel = true; break
                                 end
                             end
                         end
@@ -895,7 +1152,6 @@ local function scanAndHighlight()
                         end
                         if hasModel then break end
                     end
-
                     if foundJoker then
                         espCardGui(card, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
                         jokerCount = jokerCount + 1
@@ -913,10 +1169,18 @@ local function scanAndHighlight()
     end
 
     if cardCount > 0 then
-        local statusText = swapCount > 0 and ("Active (swaps: " .. swapCount .. ")") or "Active"
+        local parts = {}
+        if swapCount > 0 then
+            table.insert(parts, "swaps:" .. swapCount)
+        end
+        if guardBlockCount > 0 then
+            table.insert(parts, "blocked:" .. guardBlockCount)
+        end
+        local statusText = "Active"
+        if #parts > 0 then
+            statusText = "Active (" .. table.concat(parts, " ") .. ")"
+        end
         updatePanel(realCount, jokerCount, unknownCount, statusText)
-        print(("[GradeHelper] Found %d cards: %d swords, %d clowns, %d unknown"):format(
-            cardCount, realCount, jokerCount, unknownCount))
     else
         updatePanel(0, 0, 0, "No cards yet")
     end
@@ -928,7 +1192,6 @@ local function scanWithRetry()
     for attempt = 1, SCAN_RETRIES do
         local c = scanAndHighlight()
         if c > 0 then
-            -- Keep re-checking in case more cards appear
             for _ = 1, 5 do
                 task.wait(0.8)
                 local newC = scanAndHighlight()
@@ -942,10 +1205,65 @@ local function scanWithRetry()
 end
 
 ----------------------------------------------------------------------
+-- RenderStepped fast polling (every frame) for anti-rig
+----------------------------------------------------------------------
+local frameCounter = 0
+local FRAMES_PER_CHECK = 3 -- check every 3 frames (~20Hz at 60fps)
+
+local function startRenderPolling()
+    if renderConn then return end
+    renderConn = RunService.RenderStepped:Connect(function()
+        if not isGradingActive then return end
+        frameCounter = frameCounter + 1
+        if frameCounter < FRAMES_PER_CHECK then return end
+        frameCounter = 0
+
+        -- Quick re-read of AllCards.IsReal without full rescan
+        if not gradeModuleData or not gradeModuleData.AllCards then return end
+        local allCards = gradeModuleData.AllCards
+        if type(allCards) ~= "table" or #allCards == 0 then return end
+
+        local anySwap = false
+        for _, info in ipairs(allCards) do
+            if type(info) ~= "table" then continue end
+            local isReal = info.IsReal
+            local part = info.CardPart
+            if part and typeof(part) == "Instance" then
+                local prevState = cardStates[part]
+                if prevState ~= nil and prevState ~= isReal then
+                    anySwap = true
+                    swapCount = swapCount + 1
+                    cardStates[part] = isReal
+                    print(("[GradeHelper] FRAME SWAP! Was %s, now %s"):format(
+                        prevState and "sword" or "clown", isReal and "sword" or "clown"))
+                end
+            end
+        end
+
+        if anySwap then
+            -- Full rescan to update all highlights immediately
+            lastScanTime = 0 -- reset debounce
+            scanAndHighlight()
+        end
+    end)
+    track(renderConn)
+end
+
+local function stopRenderPolling()
+    if renderConn then
+        pcall(function() renderConn:Disconnect() end)
+        renderConn = nil
+    end
+end
+
+----------------------------------------------------------------------
 -- Hooks
 ----------------------------------------------------------------------
 local function hookGradeGui()
     disconnectAll()
+    clearGuards()
+    renderConn = nil
+
     local gradeGui = playerGui:FindFirstChild("GradeGui")
     if not gradeGui then return end
     local gp = gradeGui:FindFirstChild("GradePlayer")
@@ -953,13 +1271,18 @@ local function hookGradeGui()
     if gradeGui:IsA("ScreenGui") then
         track(gradeGui:GetPropertyChangedSignal("Enabled"):Connect(function()
             if gradeGui.Enabled then
+                isGradingActive = true
+                startRenderPolling()
                 task.spawn(scanWithRetry)
             else
+                isGradingActive = false
                 clearHighlights()
+                clearGuards()
                 gradeModuleData = nil
                 lastCardCount = 0
                 cardStates = {}
                 swapCount = 0
+                guardBlockCount = 0
                 updatePanel(0, 0, 0, "Waiting...")
             end
         end))
@@ -968,33 +1291,33 @@ local function hookGradeGui()
     if gp and gp:IsA("GuiObject") then
         track(gp:GetPropertyChangedSignal("Visible"):Connect(function()
             if gp.Visible then
+                isGradingActive = true
+                startRenderPolling()
                 task.spawn(scanWithRetry)
             else
+                isGradingActive = false
                 clearHighlights()
+                clearGuards()
                 gradeModuleData = nil
                 lastCardCount = 0
                 cardStates = {}
                 swapCount = 0
+                guardBlockCount = 0
                 updatePanel(0, 0, 0, "Waiting...")
             end
         end))
     end
 
-    -- Cards live under CameraModel in workspace.CurrentCamera
     local cam = workspace.CurrentCamera
     if cam then
         track(cam.DescendantAdded:Connect(function(desc)
-            if desc:IsA("BasePart") then
-                task.delay(0.3, scanAndHighlight)
-            end
+            if desc:IsA("BasePart") then task.delay(0.3, scanAndHighlight) end
         end))
         track(cam.ChildAdded:Connect(function(child)
             if child:IsA("Model") then
                 task.delay(0.3, scanAndHighlight)
                 track(child.DescendantAdded:Connect(function(desc)
-                    if desc:IsA("BasePart") then
-                        task.delay(0.2, scanAndHighlight)
-                    end
+                    if desc:IsA("BasePart") then task.delay(0.2, scanAndHighlight) end
                 end))
             end
         end))
@@ -1013,28 +1336,29 @@ local function hookGradeGui()
     local guiFolder = findGUIFolder()
     if guiFolder then
         track(guiFolder.ChildAdded:Connect(function(child)
-            if child:IsA("SurfaceGui") then
-                task.delay(0.3, scanAndHighlight)
-            end
+            if child:IsA("SurfaceGui") then task.delay(0.3, scanAndHighlight) end
         end))
     end
 
     local searchRoot = gp or gradeGui
     track(searchRoot.DescendantAdded:Connect(function(desc)
-        if desc:IsA("GuiObject") then
-            task.delay(0.4, scanAndHighlight)
-        end
+        if desc:IsA("GuiObject") then task.delay(0.4, scanAndHighlight) end
     end))
 
     local visible = true
     if gradeGui:IsA("ScreenGui") then visible = gradeGui.Enabled end
     if gp and gp:IsA("GuiObject") then visible = visible and gp.Visible end
-    if visible then task.spawn(scanWithRetry) end
+    if visible then
+        isGradingActive = true
+        startRenderPolling()
+        task.spawn(scanWithRetry)
+    end
 end
 
 local function startMonitoring()
     createPanel()
     hookGradeGui()
+    startRenderPolling()
 
     track(playerGui.ChildAdded:Connect(function(child)
         if child.Name == "GradeGui" then task.delay(0.3, hookGradeGui) end
@@ -1042,19 +1366,21 @@ local function startMonitoring()
     end))
     track(playerGui.ChildRemoved:Connect(function(child)
         if child.Name == "GradeGui" then
+            isGradingActive = false
             clearHighlights()
+            clearGuards()
             gradeModuleData = nil
             lastCardCount = 0
             cardStates = {}
             swapCount = 0
+            guardBlockCount = 0
             updatePanel(0, 0, 0, "Waiting...")
         end
     end))
 
-    -- Anti-rig heartbeat: re-scan every 0.6s while grading is active
-    -- This catches card swaps by re-reading IsReal from the module each tick
+    -- Backup slow heartbeat (1.5s) for executors without RenderStepped access
     task.spawn(function()
-        while task.wait(0.6) do
+        while task.wait(1.5) do
             local gradeGui = playerGui:FindFirstChild("GradeGui")
             if gradeGui then
                 local enabled = not gradeGui:IsA("ScreenGui") or gradeGui.Enabled
@@ -1073,16 +1399,19 @@ startMonitoring()
 
 _G.GradeRescan = function()
     clearHighlights()
+    clearGuards()
     gradeModuleData = nil
     lastCardCount = 0
     cardStates = {}
     swapCount = 0
+    guardBlockCount = 0
     return scanWithRetry()
 end
 
-print("[GradeHelper v7] Loaded! (anti-rig)")
+print("[GradeHelper v8] Loaded! (pre-click guard)")
 print("  GREEN = Your sword (pick these to grade!)")
 print("  RED   = Clown (leave alone!)")
-print("  Anti-rig: re-reads cards every 0.6s, detects swaps")
-print("  SWAPPED! warning = game rigged that card")
+print("  Anti-rig v2: RenderStepped frame polling + click guard")
+print("  Click guard BLOCKS clicks on sword cards at click time")
+print("  _G.GradeGuard = true/false to toggle guard")
 print("  _G.GradeRescan() to force rescan")
