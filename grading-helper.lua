@@ -1,11 +1,13 @@
 --[[
-    Grading Card Highlighter v6
+    Grading Card Highlighter v7
 
     GREEN  = Your sword  (BURN/pick these to grade up!)
     RED    = Joker/Clown (KEEP away - don't touch!)
     YELLOW = Unknown     (be careful)
 
     Pick the GREEN cards. Leave the RED clowns alone.
+    Anti-rig: continuously re-reads IsReal from the module every 0.6s
+    so when the game swaps cards, highlights update instantly.
 
     _G.GradeRescan()   force rescan
 ]]
@@ -26,7 +28,7 @@ local PANEL_ACCENT = Color3.fromRGB(30, 30, 42)
 local CARD_BACK_ASSET = "rbxassetid://15282838809"
 local SCAN_RETRIES = 20
 local SCAN_RETRY_DELAY = 0.4
-local DEBOUNCE_TIME = 0.2
+local DEBOUNCE_TIME = 0.15
 
 local activeHighlights = {}
 local activeConnections = {}
@@ -35,6 +37,8 @@ local gradeModuleData = nil
 local panelGui = nil
 local swordCountLabel, jokerCountLabel, unknownCountLabel, statusLabel, statusDot
 local lastCardCount = 0
+local cardStates = {} -- tracks {part -> isReal} to detect swaps
+local swapCount = 0
 
 ----------------------------------------------------------------------
 -- Panel GUI
@@ -242,14 +246,24 @@ local function track(conn) table.insert(activeConnections, conn) return conn end
 ----------------------------------------------------------------------
 -- ESP on 3D card parts
 ----------------------------------------------------------------------
-local function espCard3D(part, color, label)
+local function removeEsp3D(part)
+    if not part then return end
+    local old = part:FindFirstChild("_GHL3D")
+    if old then old:Destroy() end
+    local oldBB = part:FindFirstChild("_GHBB")
+    if oldBB then oldBB:Destroy() end
+end
+
+local function espCard3D(part, color, label, swapped)
     if not part or not part:IsA("BasePart") then return end
-    if part:FindFirstChild("_GHL3D") then return end
+
+    -- Remove old ESP so we can re-tag with new color if card swapped
+    removeEsp3D(part)
 
     local hl = Instance.new("Highlight")
     hl.Name = "_GHL3D"
     hl.FillColor = color
-    hl.FillTransparency = 0.55
+    hl.FillTransparency = swapped and 0.3 or 0.55
     hl.OutlineColor = color
     hl.OutlineTransparency = 0
     hl.Adornee = part
@@ -258,7 +272,7 @@ local function espCard3D(part, color, label)
 
     local bb = Instance.new("BillboardGui")
     bb.Name = "_GHBB"
-    bb.Size = UDim2.new(0, 90, 0, 28)
+    bb.Size = UDim2.new(0, 100, 0, swapped and 42 or 28)
     bb.StudsOffset = Vector3.new(0, 2.5, 0)
     bb.AlwaysOnTop = true
     bb.Adornee = part
@@ -266,7 +280,7 @@ local function espCard3D(part, color, label)
     table.insert(activeHighlights, bb)
 
     local lbl = Instance.new("TextLabel", bb)
-    lbl.Size = UDim2.new(1, 0, 1, 0)
+    lbl.Size = UDim2.new(1, 0, 0, 28)
     lbl.BackgroundColor3 = color
     lbl.BackgroundTransparency = 0.1
     lbl.TextColor3 = Color3.new(1, 1, 1)
@@ -278,23 +292,48 @@ local function espCard3D(part, color, label)
     ls.Color = Color3.new(0, 0, 0)
     ls.Thickness = 1
     ls.Transparency = 0.5
+
+    if swapped then
+        local warn = Instance.new("TextLabel", bb)
+        warn.Size = UDim2.new(1, 0, 0, 14)
+        warn.Position = UDim2.new(0, 0, 0, 28)
+        warn.BackgroundColor3 = Color3.fromRGB(255, 100, 0)
+        warn.BackgroundTransparency = 0.1
+        warn.TextColor3 = Color3.new(1, 1, 1)
+        warn.TextScaled = true
+        warn.Font = Enum.Font.GothamBold
+        warn.Text = "SWAPPED!"
+        Instance.new("UICorner", warn).CornerRadius = UDim.new(0, 4)
+    end
 end
 
-local function espCardGui(guiObject, color, label)
+local function removeEspGui(guiObject)
+    if not guiObject then return end
+    local old = guiObject:FindFirstChild("_GHL")
+    if old then old:Destroy() end
+    local oldTag = guiObject:FindFirstChild("_GHTag")
+    if oldTag then oldTag:Destroy() end
+    local oldWarn = guiObject:FindFirstChild("_GHSwap")
+    if oldWarn then oldWarn:Destroy() end
+end
+
+local function espCardGui(guiObject, color, label, swapped)
     if not guiObject or not guiObject:IsA("GuiObject") then return end
-    if guiObject:FindFirstChild("_GHL") then return end
+
+    -- Remove old ESP so we can re-tag with new color if card swapped
+    removeEspGui(guiObject)
 
     local stroke = Instance.new("UIStroke")
     stroke.Name = "_GHL"
     stroke.Color = color
-    stroke.Thickness = 4
+    stroke.Thickness = swapped and 6 or 4
     stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
     stroke.Parent = guiObject
     table.insert(activeHighlights, stroke)
 
     TweenService:Create(stroke,
         TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
-        {Thickness = 2, Transparency = 0.3}):Play()
+        {Thickness = swapped and 3 or 2, Transparency = 0.3}):Play()
 
     local tag = Instance.new("TextLabel")
     tag.Name = "_GHTag"
@@ -311,6 +350,24 @@ local function espCardGui(guiObject, color, label)
     tag.Parent = guiObject
     table.insert(activeHighlights, tag)
     Instance.new("UICorner", tag).CornerRadius = UDim.new(0, 4)
+
+    if swapped then
+        local warn = Instance.new("TextLabel")
+        warn.Name = "_GHSwap"
+        warn.Size = UDim2.new(0.9, 0, 0, 14)
+        warn.AnchorPoint = Vector2.new(0.5, 1)
+        warn.Position = UDim2.new(0.5, 0, 0, -25)
+        warn.BackgroundColor3 = Color3.fromRGB(255, 100, 0)
+        warn.BackgroundTransparency = 0.1
+        warn.TextColor3 = Color3.new(1, 1, 1)
+        warn.TextScaled = true
+        warn.Font = Enum.Font.GothamBold
+        warn.Text = "SWAPPED!"
+        warn.ZIndex = guiObject.ZIndex + 11
+        warn.Parent = guiObject
+        table.insert(activeHighlights, warn)
+        Instance.new("UICorner", warn).CornerRadius = UDim.new(0, 4)
+    end
 end
 
 ----------------------------------------------------------------------
@@ -558,7 +615,7 @@ local function tryGetModuleCards()
 end
 
 ----------------------------------------------------------------------
--- Apply ESP to a single card entry from AllCards
+-- Apply ESP to a single card entry from AllCards (detects swaps)
 ----------------------------------------------------------------------
 local function espFromAllCardsEntry(info)
     if type(info) ~= "table" then return nil end
@@ -566,11 +623,24 @@ local function espFromAllCardsEntry(info)
     local part = info.CardPart
     local tagged = false
 
+    -- Detect if card identity was swapped since last scan
+    local swapped = false
+    if part and typeof(part) == "Instance" then
+        local prevState = cardStates[part]
+        if prevState ~= nil and prevState ~= isReal then
+            swapped = true
+            swapCount = swapCount + 1
+            print(("[GradeHelper] SWAP DETECTED on card! Was %s, now %s"):format(
+                prevState and "sword" or "clown", isReal and "sword" or "clown"))
+        end
+        cardStates[part] = isReal
+    end
+
     if part and typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then
         if isReal then
-            espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 BURN")
+            espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 BURN", swapped)
         else
-            espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+            espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP", swapped)
         end
         tagged = true
     end
@@ -580,9 +650,9 @@ local function espFromAllCardsEntry(info)
         local guiBtn = btnClass.Object or btnClass.Button or btnClass.Frame
         if guiBtn and typeof(guiBtn) == "Instance" and guiBtn:IsA("GuiObject") and guiBtn.Parent then
             if isReal then
-                espCardGui(guiBtn, SWORD_COLOR, "\xE2\x9A\x94 BURN")
+                espCardGui(guiBtn, SWORD_COLOR, "\xE2\x9A\x94 BURN", swapped)
             else
-                espCardGui(guiBtn, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+                espCardGui(guiBtn, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP", swapped)
             end
             tagged = true
         end
@@ -843,7 +913,8 @@ local function scanAndHighlight()
     end
 
     if cardCount > 0 then
-        updatePanel(realCount, jokerCount, unknownCount, "Active")
+        local statusText = swapCount > 0 and ("Active (swaps: " .. swapCount .. ")") or "Active"
+        updatePanel(realCount, jokerCount, unknownCount, statusText)
         print(("[GradeHelper] Found %d cards: %d swords, %d clowns, %d unknown"):format(
             cardCount, realCount, jokerCount, unknownCount))
     else
@@ -887,6 +958,8 @@ local function hookGradeGui()
                 clearHighlights()
                 gradeModuleData = nil
                 lastCardCount = 0
+                cardStates = {}
+                swapCount = 0
                 updatePanel(0, 0, 0, "Waiting...")
             end
         end))
@@ -900,6 +973,8 @@ local function hookGradeGui()
                 clearHighlights()
                 gradeModuleData = nil
                 lastCardCount = 0
+                cardStates = {}
+                swapCount = 0
                 updatePanel(0, 0, 0, "Waiting...")
             end
         end))
@@ -970,13 +1045,16 @@ local function startMonitoring()
             clearHighlights()
             gradeModuleData = nil
             lastCardCount = 0
+            cardStates = {}
+            swapCount = 0
             updatePanel(0, 0, 0, "Waiting...")
         end
     end))
 
-    -- Aggressive heartbeat: re-scan every 1.5s while grading is active
+    -- Anti-rig heartbeat: re-scan every 0.6s while grading is active
+    -- This catches card swaps by re-reading IsReal from the module each tick
     task.spawn(function()
-        while task.wait(1.5) do
+        while task.wait(0.6) do
             local gradeGui = playerGui:FindFirstChild("GradeGui")
             if gradeGui then
                 local enabled = not gradeGui:IsA("ScreenGui") or gradeGui.Enabled
@@ -997,11 +1075,14 @@ _G.GradeRescan = function()
     clearHighlights()
     gradeModuleData = nil
     lastCardCount = 0
+    cardStates = {}
+    swapCount = 0
     return scanWithRetry()
 end
 
-print("[GradeHelper v6] Loaded!")
+print("[GradeHelper v7] Loaded! (anti-rig)")
 print("  GREEN = Your sword (pick these to grade!)")
 print("  RED   = Clown (leave alone!)")
-print("  Tip: Pick the GREEN swords!")
+print("  Anti-rig: re-reads cards every 0.6s, detects swaps")
+print("  SWAPPED! warning = game rigged that card")
 print("  _G.GradeRescan() to force rescan")
