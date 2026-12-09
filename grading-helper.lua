@@ -1,19 +1,11 @@
 --[[
-    Grading Card Highlighter v5
+    Grading Card Highlighter v6
 
-    RED    = Joker card  (BURN these - pick red!)
-    GREEN  = Your sword  (KEEP safe - don't touch!)
+    GREEN  = Your sword  (BURN/pick these to grade up!)
+    RED    = Joker/Clown (KEEP away - don't touch!)
     YELLOW = Unknown     (be careful)
 
-    How the game's card system works (from bytecode analysis):
-    - AnimationPlayer.GetCameraModel() returns a Model under workspace.CurrentCamera
-    - SetupCards creates CardPart (BasePart) inside the CameraModel
-    - BackGui/FrontGui are SurfaceGuis parented to a "GUIFolder" Folder
-      (created by ReplicatedFirst.ui), NOT to the CardPart directly
-    - SurfaceGuis have .Adornee = CardPart to render on the 3D part
-    - Real swords get CreateFrontDisplayClass (ViewportFrame with sword model)
-    - Jokers use JokerCardFrame prefab (no ViewportFrame)
-    - AllCards table has {IsReal, CardPart, ButtonClass, FrontDisplayClass, ...}
+    Pick the GREEN cards. Leave the RED clowns alone.
 
     _G.GradeRescan()   force rescan
 ]]
@@ -32,9 +24,9 @@ local UNKNOWN_COLOR = Color3.fromRGB(255, 200, 0)
 local PANEL_BG = Color3.fromRGB(18, 18, 24)
 local PANEL_ACCENT = Color3.fromRGB(30, 30, 42)
 local CARD_BACK_ASSET = "rbxassetid://15282838809"
-local SCAN_RETRIES = 15
-local SCAN_RETRY_DELAY = 0.5
-local DEBOUNCE_TIME = 0.3
+local SCAN_RETRIES = 20
+local SCAN_RETRY_DELAY = 0.4
+local DEBOUNCE_TIME = 0.2
 
 local activeHighlights = {}
 local activeConnections = {}
@@ -42,6 +34,7 @@ local lastScanTime = 0
 local gradeModuleData = nil
 local panelGui = nil
 local swordCountLabel, jokerCountLabel, unknownCountLabel, statusLabel, statusDot
+local lastCardCount = 0
 
 ----------------------------------------------------------------------
 -- Panel GUI
@@ -174,15 +167,15 @@ local function createPanel()
     end
 
     swordCountLabel = row(frame, 68, SWORD_COLOR, "\xE2\x9A\x94", "Swords")
-    jokerCountLabel = row(frame, 96, JOKER_COLOR, "\xF0\x9F\x83\x8F", "Jokers")
+    jokerCountLabel = row(frame, 96, JOKER_COLOR, "\xF0\x9F\xA4\xA1", "Clowns")
     unknownCountLabel = row(frame, 124, UNKNOWN_COLOR, "\xE2\x9D\x93", "Unknown")
 
     local tip = Instance.new("TextLabel", frame)
     tip.Size = UDim2.new(1, -16, 0, 22)
     tip.Position = UDim2.new(0, 8, 1, -26)
     tip.BackgroundTransparency = 1
-    tip.Text = "Pick RED cards only!"
-    tip.TextColor3 = JOKER_COLOR
+    tip.Text = "Pick GREEN swords!"
+    tip.TextColor3 = SWORD_COLOR
     tip.TextSize = 10
     tip.Font = Enum.Font.GothamBold
     tip.TextXAlignment = Enum.TextXAlignment.Center
@@ -265,7 +258,7 @@ local function espCard3D(part, color, label)
 
     local bb = Instance.new("BillboardGui")
     bb.Name = "_GHBB"
-    bb.Size = UDim2.new(0, 80, 0, 26)
+    bb.Size = UDim2.new(0, 90, 0, 28)
     bb.StudsOffset = Vector3.new(0, 2.5, 0)
     bb.AlwaysOnTop = true
     bb.Adornee = part
@@ -305,7 +298,7 @@ local function espCardGui(guiObject, color, label)
 
     local tag = Instance.new("TextLabel")
     tag.Name = "_GHTag"
-    tag.Size = UDim2.new(0.9, 0, 0, 20)
+    tag.Size = UDim2.new(0.9, 0, 0, 22)
     tag.AnchorPoint = Vector2.new(0.5, 1)
     tag.Position = UDim2.new(0.5, 0, 0, -3)
     tag.BackgroundColor3 = color
@@ -321,15 +314,33 @@ local function espCardGui(guiObject, color, label)
 end
 
 ----------------------------------------------------------------------
--- Card detection: check if a SurfaceGui's content indicates sword
+-- Card detection helpers
 ----------------------------------------------------------------------
+local function isJokerName(name)
+    local low = name:lower()
+    return low:find("joker") ~= nil or low:find("clown") ~= nil or low:find("jester") ~= nil
+end
+
 local function surfaceGuiHasSwordContent(gui)
+    local hasViewport = false
+    local hasModel = false
+    local isJoker = false
+
     for _, desc in ipairs(gui:GetDescendants()) do
+        if isJokerName(desc.Name) then
+            isJoker = true
+            break
+        end
+        if desc.Name == "JokerCardFrame" then
+            isJoker = true
+            break
+        end
         if desc:IsA("ViewportFrame") then
+            hasViewport = true
             for _, child in ipairs(desc:GetDescendants()) do
                 if child:IsA("MeshPart") or child:IsA("UnionOperation")
                     or child:IsA("Model") or child:IsA("SpecialMesh") then
-                    return true
+                    hasModel = true
                 end
             end
         end
@@ -337,6 +348,9 @@ local function surfaceGuiHasSwordContent(gui)
             return true
         end
     end
+
+    if isJoker then return false end
+    if hasViewport and hasModel then return true end
     return false
 end
 
@@ -357,11 +371,9 @@ local function findCardPartsFromCamera()
 end
 
 local function findGUIFolder()
-    -- GUIFolder is a Folder created by ReplicatedFirst.ui, parented to PlayerGui
     local folder = playerGui:FindFirstChild("GUIFolder")
     if folder then return folder end
 
-    -- Also check workspace and Camera
     folder = workspace:FindFirstChild("GUIFolder")
     if folder then return folder end
 
@@ -371,7 +383,6 @@ local function findGUIFolder()
         if folder then return folder end
     end
 
-    -- Search PlayerGui descendants
     for _, child in ipairs(playerGui:GetChildren()) do
         if child:IsA("Folder") and child.Name == "GUIFolder" then
             return child
@@ -382,48 +393,52 @@ local function findGUIFolder()
 end
 
 local function classifyCardPart(part, guiFolder)
-    -- Check if any SurfaceGui in GUIFolder has Adornee == this part
+    -- Check GUIFolder SurfaceGuis adorned to this part
     if guiFolder then
-        for _, gui in ipairs(guiFolder:GetChildren()) do
-            if gui:IsA("SurfaceGui") and gui.Adornee == part then
-                if gui.Name == "FrontGui" then
-                    if surfaceGuiHasSwordContent(gui) then
-                        return true -- sword
-                    end
-                end
-                if gui.Name == "BackGui" then
-                    -- Found BackGui but keep checking for FrontGui
-                end
-            end
-        end
-
-        -- Check if this part has ANY FrontGui with sword content adorned to it
         local hasFront = false
-        local hasSwordContent = false
+        local isSword = false
+        local isJoker = false
+
         for _, gui in ipairs(guiFolder:GetDescendants()) do
             if gui:IsA("SurfaceGui") and gui.Adornee == part then
                 if gui.Name == "FrontGui" then
                     hasFront = true
                     if surfaceGuiHasSwordContent(gui) then
-                        hasSwordContent = true
+                        isSword = true
+                    end
+                    -- Check for joker content specifically
+                    for _, desc in ipairs(gui:GetDescendants()) do
+                        if isJokerName(desc.Name) or desc.Name == "JokerCardFrame" then
+                            isJoker = true
+                            break
+                        end
                     end
                 end
             end
         end
-        if hasFront then return hasSwordContent end
+
+        if hasFront then
+            if isJoker then return false end
+            return isSword
+        end
     end
 
-    -- Fallback: check direct children of the part
+    -- Fallback: check direct children
     local frontGui = part:FindFirstChild("FrontGui")
     if frontGui then
+        for _, desc in ipairs(frontGui:GetDescendants()) do
+            if isJokerName(desc.Name) or desc.Name == "JokerCardFrame" then
+                return false
+            end
+        end
         if surfaceGuiHasSwordContent(frontGui) then return true end
         return false
     end
 
     local backGui = part:FindFirstChild("BackGui")
-    if backGui and not frontGui then return false end
+    if backGui and not frontGui then return nil end
 
-    return nil -- unknown
+    return nil
 end
 
 ----------------------------------------------------------------------
@@ -543,21 +558,60 @@ local function tryGetModuleCards()
 end
 
 ----------------------------------------------------------------------
+-- Apply ESP to a single card entry from AllCards
+----------------------------------------------------------------------
+local function espFromAllCardsEntry(info)
+    if type(info) ~= "table" then return nil end
+    local isReal = info.IsReal
+    local part = info.CardPart
+    local tagged = false
+
+    if part and typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then
+        if isReal then
+            espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 BURN")
+        else
+            espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+        end
+        tagged = true
+    end
+
+    local btnClass = info.ButtonClass
+    if btnClass and type(btnClass) == "table" then
+        local guiBtn = btnClass.Object or btnClass.Button or btnClass.Frame
+        if guiBtn and typeof(guiBtn) == "Instance" and guiBtn:IsA("GuiObject") and guiBtn.Parent then
+            if isReal then
+                espCardGui(guiBtn, SWORD_COLOR, "\xE2\x9A\x94 BURN")
+            else
+                espCardGui(guiBtn, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+            end
+            tagged = true
+        end
+    end
+
+    if tagged then
+        return isReal
+    end
+    return nil
+end
+
+----------------------------------------------------------------------
 -- Main scan
 ----------------------------------------------------------------------
 local function scanAndHighlight()
     local now = os.clock()
-    if now - lastScanTime < DEBOUNCE_TIME then return 0 end
+    if now - lastScanTime < DEBOUNCE_TIME then return lastCardCount end
     lastScanTime = now
     clearHighlights()
 
     local gradeGui = playerGui:FindFirstChild("GradeGui")
     if not gradeGui then
         updatePanel(0, 0, 0, "Waiting...")
+        lastCardCount = 0
         return 0
     end
     if gradeGui:IsA("ScreenGui") and not gradeGui.Enabled then
         updatePanel(0, 0, 0, "Waiting...")
+        lastCardCount = 0
         return 0
     end
 
@@ -565,37 +619,22 @@ local function scanAndHighlight()
 
     local cardCount, realCount, jokerCount, unknownCount = 0, 0, 0, 0
     local guiFolder = findGUIFolder()
+    local taggedParts = {}
 
     -- ===== Method 1: Executor APIs (most reliable) =====
     local allCards = tryGetModuleCards()
     if allCards and #allCards > 0 then
         for _, info in ipairs(allCards) do
-            if type(info) ~= "table" then continue end
-            local isReal = info.IsReal
-            local part = info.CardPart
-
-            -- ESP on the 3D CardPart
-            if part and typeof(part) == "Instance" and part:IsA("BasePart") and part.Parent then
-                if isReal then
-                    espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 KEEP")
+            local result = espFromAllCardsEntry(info)
+            if result ~= nil then
+                cardCount = cardCount + 1
+                if result then
                     realCount = realCount + 1
                 else
-                    espCard3D(part, JOKER_COLOR, "\xF0\x9F\x83\x8F BURN")
                     jokerCount = jokerCount + 1
                 end
-                cardCount = cardCount + 1
-            end
-
-            -- Also ESP on the GUI button (ButtonClass.Object is the ImageButton)
-            local btnClass = info.ButtonClass
-            if btnClass and type(btnClass) == "table" then
-                local guiBtn = btnClass.Object or btnClass.Button or btnClass.Frame
-                if guiBtn and typeof(guiBtn) == "Instance" and guiBtn:IsA("GuiObject") and guiBtn.Parent then
-                    if isReal then
-                        espCardGui(guiBtn, SWORD_COLOR, "\xE2\x9A\x94 KEEP")
-                    else
-                        espCardGui(guiBtn, JOKER_COLOR, "\xF0\x9F\x83\x8F BURN")
-                    end
+                if info.CardPart and typeof(info.CardPart) == "Instance" then
+                    taggedParts[info.CardPart] = true
                 end
             end
         end
@@ -605,40 +644,46 @@ local function scanAndHighlight()
     if cardCount == 0 then
         local cameraParts = findCardPartsFromCamera()
         for _, part in ipairs(cameraParts) do
-            local isSword = classifyCardPart(part, guiFolder)
-            if isSword == true then
-                espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 KEEP")
-                realCount = realCount + 1
-            elseif isSword == false then
-                espCard3D(part, JOKER_COLOR, "\xF0\x9F\x83\x8F BURN")
-                jokerCount = jokerCount + 1
-            else
-                espCard3D(part, UNKNOWN_COLOR, "\xE2\x9D\x93")
-                unknownCount = unknownCount + 1
+            if not taggedParts[part] then
+                local isSword = classifyCardPart(part, guiFolder)
+                if isSword == true then
+                    espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 BURN")
+                    realCount = realCount + 1
+                    cardCount = cardCount + 1
+                elseif isSword == false then
+                    espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+                    jokerCount = jokerCount + 1
+                    cardCount = cardCount + 1
+                else
+                    espCard3D(part, UNKNOWN_COLOR, "\xE2\x9D\x93")
+                    unknownCount = unknownCount + 1
+                    cardCount = cardCount + 1
+                end
+                taggedParts[part] = true
             end
-            cardCount = cardCount + 1
         end
     end
 
     -- ===== Method 3: Scan workspace root for CardParts =====
     if cardCount == 0 then
         for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj:IsA("BasePart") then
+            if obj:IsA("BasePart") and not taggedParts[obj] then
                 local hasBack = obj:FindFirstChild("BackGui")
                 local hasFront = obj:FindFirstChild("FrontGui")
                 if hasBack or hasFront then
                     local isSword = classifyCardPart(obj, guiFolder)
                     if isSword == true then
-                        espCard3D(obj, SWORD_COLOR, "\xE2\x9A\x94 KEEP")
+                        espCard3D(obj, SWORD_COLOR, "\xE2\x9A\x94 BURN")
                         realCount = realCount + 1
                     elseif isSword == false then
-                        espCard3D(obj, JOKER_COLOR, "\xF0\x9F\x83\x8F BURN")
+                        espCard3D(obj, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
                         jokerCount = jokerCount + 1
                     else
                         espCard3D(obj, UNKNOWN_COLOR, "\xE2\x9D\x93")
                         unknownCount = unknownCount + 1
                     end
                     cardCount = cardCount + 1
+                    taggedParts[obj] = true
                 end
             end
         end
@@ -650,26 +695,45 @@ local function scanAndHighlight()
         for _, gui in ipairs(guiFolder:GetDescendants()) do
             if gui:IsA("SurfaceGui") and gui.Adornee and gui.Adornee:IsA("BasePart") then
                 local part = gui.Adornee
-                if not adornees[part] then
-                    adornees[part] = {}
+                if not taggedParts[part] then
+                    if not adornees[part] then
+                        adornees[part] = {}
+                    end
+                    table.insert(adornees[part], gui)
                 end
-                table.insert(adornees[part], gui)
             end
         end
 
         for part, guis in pairs(adornees) do
             if not part.Parent then continue end
             local isSword = false
+            local isJoker = false
             for _, gui in ipairs(guis) do
-                if gui.Name == "FrontGui" and surfaceGuiHasSwordContent(gui) then
-                    isSword = true
-                    break
+                if gui.Name == "FrontGui" then
+                    for _, desc in ipairs(gui:GetDescendants()) do
+                        if isJokerName(desc.Name) or desc.Name == "JokerCardFrame" then
+                            isJoker = true
+                            break
+                        end
+                    end
+                    if not isJoker and surfaceGuiHasSwordContent(gui) then
+                        isSword = true
+                    end
                 end
             end
-            espCard3D(part, isSword and SWORD_COLOR or JOKER_COLOR,
-                isSword and "\xE2\x9A\x94 KEEP" or "\xF0\x9F\x83\x8F BURN")
-            if isSword then realCount = realCount + 1 else jokerCount = jokerCount + 1 end
+
+            if isJoker then
+                espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+                jokerCount = jokerCount + 1
+            elseif isSword then
+                espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 BURN")
+                realCount = realCount + 1
+            else
+                espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+                jokerCount = jokerCount + 1
+            end
             cardCount = cardCount + 1
+            taggedParts[part] = true
         end
     end
 
@@ -691,7 +755,12 @@ local function scanAndHighlight()
                         if card:IsA("GuiObject") and not card:IsA("UIListLayout")
                             and not card:IsA("UIGridLayout") and not card:IsA("UIPadding") then
                             local hasModel = false
+                            local foundJoker = false
                             for _, d in ipairs(card:GetDescendants()) do
+                                if isJokerName(d.Name) or d.Name == "JokerCardFrame" then
+                                    foundJoker = true
+                                    break
+                                end
                                 if d:IsA("ViewportFrame") then
                                     for _, c in ipairs(d:GetDescendants()) do
                                         if c:IsA("MeshPart") or c:IsA("Model")
@@ -704,17 +773,19 @@ local function scanAndHighlight()
                                 if d.Name == "SwordGridButton" or d.Name == "FrontDisplayClass" then
                                     hasModel = true; break
                                 end
-                                if d.Name:lower():find("joker") then hasModel = false; break end
                                 if hasModel then break end
                             end
 
                             local target = card:FindFirstChildWhichIsA("ImageButton", true)
                                 or card:FindFirstChildWhichIsA("TextButton", true) or card
-                            if hasModel then
-                                espCardGui(target, SWORD_COLOR, "\xE2\x9A\x94 KEEP")
+                            if foundJoker then
+                                espCardGui(target, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+                                jokerCount = jokerCount + 1
+                            elseif hasModel then
+                                espCardGui(target, SWORD_COLOR, "\xE2\x9A\x94 BURN")
                                 realCount = realCount + 1
                             else
-                                espCardGui(target, JOKER_COLOR, "\xF0\x9F\x83\x8F BURN")
+                                espCardGui(target, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
                                 jokerCount = jokerCount + 1
                             end
                             cardCount = cardCount + 1
@@ -735,7 +806,12 @@ local function scanAndHighlight()
                 local card = desc.Parent
                 if card and card:IsA("GuiObject") then
                     local hasModel = false
+                    local foundJoker = false
                     for _, d in ipairs(card:GetDescendants()) do
+                        if isJokerName(d.Name) or d.Name == "JokerCardFrame" then
+                            foundJoker = true
+                            break
+                        end
                         if d:IsA("ViewportFrame") then
                             for _, c in ipairs(d:GetChildren()) do
                                 if c:IsA("MeshPart") or c:IsA("Model") or c:IsA("Camera") then
@@ -747,15 +823,17 @@ local function scanAndHighlight()
                         if d.Name == "SwordGridButton" or d.Name == "FrontDisplayClass" then
                             hasModel = true; break
                         end
-                        if d.Name:lower():find("joker") then hasModel = false; break end
                         if hasModel then break end
                     end
 
-                    if hasModel then
-                        espCardGui(card, SWORD_COLOR, "\xE2\x9A\x94 KEEP")
+                    if foundJoker then
+                        espCardGui(card, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
+                        jokerCount = jokerCount + 1
+                    elseif hasModel then
+                        espCardGui(card, SWORD_COLOR, "\xE2\x9A\x94 BURN")
                         realCount = realCount + 1
                     else
-                        espCardGui(card, JOKER_COLOR, "\xF0\x9F\x83\x8F BURN")
+                        espCardGui(card, JOKER_COLOR, "\xF0\x9F\xA4\xA1 KEEP")
                         jokerCount = jokerCount + 1
                     end
                     cardCount = cardCount + 1
@@ -766,18 +844,27 @@ local function scanAndHighlight()
 
     if cardCount > 0 then
         updatePanel(realCount, jokerCount, unknownCount, "Active")
-        print(("[GradeHelper] Found %d cards: %d swords, %d jokers, %d unknown"):format(
+        print(("[GradeHelper] Found %d cards: %d swords, %d clowns, %d unknown"):format(
             cardCount, realCount, jokerCount, unknownCount))
     else
         updatePanel(0, 0, 0, "No cards yet")
     end
+    lastCardCount = cardCount
     return cardCount
 end
 
 local function scanWithRetry()
-    for _ = 1, SCAN_RETRIES do
+    for attempt = 1, SCAN_RETRIES do
         local c = scanAndHighlight()
-        if c > 0 then return c end
+        if c > 0 then
+            -- Keep re-checking in case more cards appear
+            for _ = 1, 5 do
+                task.wait(0.8)
+                local newC = scanAndHighlight()
+                if newC > c then c = newC end
+            end
+            return c
+        end
         task.wait(SCAN_RETRY_DELAY)
     end
     return 0
@@ -799,6 +886,7 @@ local function hookGradeGui()
             else
                 clearHighlights()
                 gradeModuleData = nil
+                lastCardCount = 0
                 updatePanel(0, 0, 0, "Waiting...")
             end
         end))
@@ -811,6 +899,7 @@ local function hookGradeGui()
             else
                 clearHighlights()
                 gradeModuleData = nil
+                lastCardCount = 0
                 updatePanel(0, 0, 0, "Waiting...")
             end
         end))
@@ -821,25 +910,24 @@ local function hookGradeGui()
     if cam then
         track(cam.DescendantAdded:Connect(function(desc)
             if desc:IsA("BasePart") then
-                task.delay(0.5, scanAndHighlight)
+                task.delay(0.3, scanAndHighlight)
             end
         end))
         track(cam.ChildAdded:Connect(function(child)
             if child:IsA("Model") then
-                task.delay(0.5, scanAndHighlight)
+                task.delay(0.3, scanAndHighlight)
                 track(child.DescendantAdded:Connect(function(desc)
                     if desc:IsA("BasePart") then
-                        task.delay(0.3, scanAndHighlight)
+                        task.delay(0.2, scanAndHighlight)
                     end
                 end))
             end
         end))
     end
 
-    -- Also watch workspace for any BaseParts with GUI children
     track(workspace.DescendantAdded:Connect(function(desc)
         if desc:IsA("BasePart") then
-            task.delay(0.5, function()
+            task.delay(0.4, function()
                 if desc:FindFirstChild("BackGui") or desc:FindFirstChild("FrontGui") then
                     scanAndHighlight()
                 end
@@ -847,21 +935,19 @@ local function hookGradeGui()
         end
     end))
 
-    -- Watch GUIFolder for new SurfaceGuis being added
     local guiFolder = findGUIFolder()
     if guiFolder then
         track(guiFolder.ChildAdded:Connect(function(child)
             if child:IsA("SurfaceGui") then
-                task.delay(0.5, scanAndHighlight)
+                task.delay(0.3, scanAndHighlight)
             end
         end))
     end
 
-    -- Watch GradeGui for new children
     local searchRoot = gp or gradeGui
     track(searchRoot.DescendantAdded:Connect(function(desc)
         if desc:IsA("GuiObject") then
-            task.delay(0.6, scanAndHighlight)
+            task.delay(0.4, scanAndHighlight)
         end
     end))
 
@@ -883,17 +969,18 @@ local function startMonitoring()
         if child.Name == "GradeGui" then
             clearHighlights()
             gradeModuleData = nil
+            lastCardCount = 0
             updatePanel(0, 0, 0, "Waiting...")
         end
     end))
 
-    -- Heartbeat: re-scan when grading is active but no highlights found
+    -- Aggressive heartbeat: re-scan every 1.5s while grading is active
     task.spawn(function()
-        while task.wait(2) do
+        while task.wait(1.5) do
             local gradeGui = playerGui:FindFirstChild("GradeGui")
             if gradeGui then
                 local enabled = not gradeGui:IsA("ScreenGui") or gradeGui.Enabled
-                if enabled and #activeHighlights == 0 then
+                if enabled then
                     scanAndHighlight()
                 end
             end
@@ -909,11 +996,12 @@ startMonitoring()
 _G.GradeRescan = function()
     clearHighlights()
     gradeModuleData = nil
+    lastCardCount = 0
     return scanWithRetry()
 end
 
-print("[GradeHelper v5] Loaded! (full bytecode analysis)")
-print("  RED  = Joker (burn these!)")
-print("  GREEN = Your sword (keep safe!)")
-print("  Scans: Camera > Workspace > GUIFolder > GradeGui > Brute force")
+print("[GradeHelper v6] Loaded!")
+print("  GREEN = Your sword (pick these to grade!)")
+print("  RED   = Clown (leave alone!)")
+print("  Tip: Pick the GREEN swords!")
 print("  _G.GradeRescan() to force rescan")
