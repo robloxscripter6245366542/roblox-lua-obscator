@@ -1,5 +1,5 @@
 --[[
-    Grading Card Highlighter v9  —  full rewrite, honest edition
+    Grading Card Highlighter v9.1 —  full rewrite, honest edition
     ================================================================
 
     HOW THE GRADING MINIGAME ACTUALLY WORKS (from deobfuscating the game):
@@ -148,7 +148,7 @@ local function createPanel()
     Instance.new("UICorner", title).CornerRadius = UDim.new(0, 10)
     local tt = Instance.new("TextLabel", title)
     tt.Size = UDim2.new(1, -12, 1, 0); tt.Position = UDim2.new(0, 10, 0, 0)
-    tt.BackgroundTransparency = 1; tt.Text = "Grade Helper v9"
+    tt.BackgroundTransparency = 1; tt.Text = "Grade Helper v9.1"
     tt.TextColor3 = Color3.new(1, 1, 1); tt.TextSize = 13
     tt.Font = Enum.Font.GothamBold; tt.TextXAlignment = Enum.TextXAlignment.Left
 
@@ -511,21 +511,23 @@ local function installGuard(btn)
     local ok, conns = pcall(EXEC.getconns, btn.MouseButton1Click)
     if not ok or type(conns) ~= "table" then return end
 
-    local origFns = {}
+    local origFns, disabledConns = {}, {}
     for _, c in ipairs(conns) do
         if c.Function then
             table.insert(origFns, c.Function)
+            table.insert(disabledConns, c)   -- keep the connection objects to re-enable later
             pcall(function() c:Disable() end)
         end
     end
     if #origFns == 0 then return end
-    guardedButtons[btn] = true
 
     local function fireOriginals()
         for _, fn in ipairs(origFns) do pcall(fn) end
     end
 
-    track(btn.MouseButton1Click:Connect(function()
+    -- NOTE: do NOT track() this via activeConnections. We own its lifecycle in
+    -- clearGuards so re-hooking mid-round can't orphan a disabled button.
+    local guardConn = btn.MouseButton1Click:Connect(function()
         if not _G.GradeGuard then fireOriginals(); return end
 
         -- Re-read truth for THIS button at click time
@@ -548,17 +550,20 @@ local function installGuard(btn)
             return                      -- BLOCK: this is your sword
         end
         fireOriginals()                 -- safe (joker or unknown) -> allow
-    end))
+    end)
+
+    guardedButtons[btn] = { conn = guardConn, disabled = disabledConns }
 end
 
 clearGuards = function()
-    if EXEC.getconns then
-        for btn in pairs(guardedButtons) do
-            pcall(function()
-                for _, c in ipairs(EXEC.getconns(btn.MouseButton1Click)) do
-                    pcall(function() c:Enable() end)
-                end
-            end)
+    for _, data in pairs(guardedButtons) do
+        -- remove our guard
+        if data.conn then pcall(function() data.conn:Disconnect() end) end
+        -- restore the game's original click handlers
+        if data.disabled then
+            for _, c in ipairs(data.disabled) do
+                pcall(function() c:Enable() end)
+            end
         end
     end
     guardedButtons = {}
@@ -644,7 +649,7 @@ scanAndHighlight = function()
 
                 local color, label
                 if isReal then
-                    color, label = SWORD_COLOR, "\xE2\x9A\x94 SWORD"   -- keep
+                    color, label = SWORD_COLOR, "\xE2\x9A\x94 KEEP"   -- keep
                     swords = swords + 1
                 else
                     color, label = JOKER_COLOR, "\xF0\x9F\xA4\xA1 BURN" -- safe
@@ -677,7 +682,7 @@ scanAndHighlight = function()
     local function handlePart(part, container)
         local cls = visualClassify(container or part)
         if cls == true then
-            espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 SWORD"); swords = swords + 1
+            espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 KEEP"); swords = swords + 1
         elseif cls == false then
             espCard3D(part, JOKER_COLOR, "\xF0\x9F\xA4\xA1 BURN"); jokers = jokers + 1
         else
@@ -753,6 +758,9 @@ local function startRenderPolling()
 
         if not (gradeObj and allCardsLooksValid(gradeObj)) then return end
         local cards = rawget(gradeObj, "AllCards")
+        -- Only DETECT a difference here; let scanAndHighlight own the counting
+        -- and the "SWAPPED" rendering (don't mutate cardStates in this loop,
+        -- or the rescan would see no change and skip the warning).
         local changed = false
         for _, info in ipairs(cards) do
             if type(info) == "table" then
@@ -761,10 +769,7 @@ local function startRenderPolling()
                     local key = cardKey(info, entryPart(info), entryButton(info))
                     local prev = cardStates[key]
                     if prev ~= nil and prev ~= isReal then
-                        changed = true; swapCount = swapCount + 1
-                        cardStates[key] = isReal
-                    elseif prev == nil then
-                        cardStates[key] = isReal
+                        changed = true
                     end
                 end
             end
@@ -785,6 +790,7 @@ end
 
 local function hookGradeGui()
     disconnectAll()
+    clearGuards()          -- re-enable any buttons we had guarded before re-hooking
     renderConn = nil
 
     local gg = playerGui:FindFirstChild("GradeGui")
@@ -864,7 +870,7 @@ start()
 _G.GradeRescan = function() resetRound(); return scanWithRetry() end
 
 print("========================================")
-print("[GradeHelper v9] loaded")
+print("[GradeHelper v9.1] loaded")
 print("  GREEN \xE2\x9A\x94 = your sword (DON'T burn)")
 print("  RED   \xF0\x9F\xA4\xA1 = joker (safe to burn)")
 print("  YELLOW \xE2\x9D\x93 = unknown (data not readable)")
