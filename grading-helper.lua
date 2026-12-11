@@ -1,5 +1,5 @@
 --[[
-    Grading Card Highlighter v9.1 —  full rewrite, honest edition
+    Grading Card Highlighter v9.2 —  full rewrite, honest edition
     ================================================================
 
     HOW THE GRADING MINIGAME ACTUALLY WORKS (from deobfuscating the game):
@@ -148,7 +148,7 @@ local function createPanel()
     Instance.new("UICorner", title).CornerRadius = UDim.new(0, 10)
     local tt = Instance.new("TextLabel", title)
     tt.Size = UDim2.new(1, -12, 1, 0); tt.Position = UDim2.new(0, 10, 0, 0)
-    tt.BackgroundTransparency = 1; tt.Text = "Grade Helper v9.1"
+    tt.BackgroundTransparency = 1; tt.Text = "Grade Helper v9.2"
     tt.TextColor3 = Color3.new(1, 1, 1); tt.TextSize = 13
     tt.Font = Enum.Font.GothamBold; tt.TextXAlignment = Enum.TextXAlignment.Left
 
@@ -387,30 +387,31 @@ local HAS_ANY_READ = EXEC.getgc or EXEC.getupvalues or EXEC.getupvalue or EXEC.g
 ----------------------------------------------------------------------
 -- Find the LIVE grade object (the table that owns AllCards)
 ----------------------------------------------------------------------
-local function looksLikeGradeObject(t)
-    if type(t) ~= "table" then return false end
-    local ok, hasCards = pcall(function() return rawget(t, "AllCards") end)
-    if not ok or type(hasCards) ~= "table" then return false end
-    -- Needs at least one of the distinctive sibling fields
-    for _, f in ipairs({ "NumJokersToBurn", "SelectedJokers", "SelectedReal", "SelectedCards" }) do
-        local ok2, v = pcall(function() return rawget(t, f) end)
-        if ok2 and v ~= nil then return true end
+local function isCardEntry(e)
+    if type(e) ~= "table" then return false end
+    for _, f in ipairs({ "IsReal", "CardPart", "ButtonClass", "FrontDisplayClass" }) do
+        local ok, v = pcall(function() return rawget(e, f) end)
+        if ok and v ~= nil then return true end
     end
     return false
 end
 
+-- A table "owns the cards" if AllCards is a non-empty array of card-shaped
+-- entries. We deliberately DO NOT require IsReal to be a boolean: the game may
+-- set it lazily (nil until a card is revealed), and that over-strict check made
+-- v9 reject the real table and highlight nothing.
 local function allCardsLooksValid(t)
     if type(t) ~= "table" then return false end
     local ok, cards = pcall(function() return rawget(t, "AllCards") end)
     if not ok or type(cards) ~= "table" or #cards == 0 then return false end
-    -- Entry must carry IsReal (boolean) — the truth flag
     for _, e in ipairs(cards) do
-        if type(e) == "table" then
-            local ok2, ir = pcall(function() return rawget(e, "IsReal") end)
-            if ok2 and type(ir) == "boolean" then return true end
-        end
+        if isCardEntry(e) then return true end
     end
     return false
+end
+
+local function looksLikeGradeObject(t)
+    return allCardsLooksValid(t)
 end
 
 local function findGradeObject()
@@ -633,33 +634,38 @@ scanAndHighlight = function()
         local cards = rawget(obj, "AllCards")
         for _, info in ipairs(cards) do
             if type(info) == "table" then
-                local okIR, isReal = pcall(function() return rawget(info, "IsReal") end)
-                isReal = okIR and isReal or false
+                local okIR, rawReal = pcall(function() return rawget(info, "IsReal") end)
+                -- state: true = sword, false = joker, nil = not revealed/known yet
+                local state
+                if okIR and rawReal ~= nil then state = (rawReal and true) or false end
                 local part = entryPart(info)
                 local btn  = entryButton(info)
                 local key  = cardKey(info, part, btn)
 
-                -- swap detection
+                -- swap detection (only when we actually know the state)
                 local swapped = false
                 local prev = cardStates[key]
-                if prev ~= nil and prev ~= isReal then
+                if state ~= nil and prev ~= nil and prev ~= state then
                     swapped = true; swapCount = swapCount + 1
                 end
-                cardStates[key] = isReal
+                if state ~= nil then cardStates[key] = state end
 
                 local color, label
-                if isReal then
-                    color, label = SWORD_COLOR, "\xE2\x9A\x94 KEEP"   -- keep
+                if state == true then
+                    color, label = SWORD_COLOR, "\xE2\x9A\x94 KEEP"
                     swords = swords + 1
-                else
-                    color, label = JOKER_COLOR, "\xF0\x9F\xA4\xA1 BURN" -- safe
+                elseif state == false then
+                    color, label = JOKER_COLOR, "\xF0\x9F\xA4\xA1 BURN"
                     jokers = jokers + 1
+                else
+                    color, label = UNKNOWN_COLOR, "\xE2\x9D\x93 ?"
+                    unknowns = unknowns + 1
                 end
 
                 if part then espCard3D(part, color, label, swapped) end
                 if btn then
                     espCardGui(btn, color, label, swapped)
-                    installGuard(btn)
+                    if state == true then installGuard(btn) end   -- only guard known swords
                 end
             end
         end
@@ -670,16 +676,21 @@ scanAndHighlight = function()
         local status = "Reading card data \xE2\x9C\x93"
         if #extra > 0 then status = status .. " (" .. table.concat(extra, " ") .. ")" end
         setPanel(swords, jokers, unknowns, status, SWORD_COLOR,
-            "GREEN = your sword (don't burn). RED = joker (burn these). Guard blocks clicks on swords.")
-        return swords + jokers
+            "GREEN=KEEP (your sword) \xC2\xB7 RED=BURN (joker) \xC2\xB7 YELLOW=not revealed yet. Guard blocks clicks on swords.")
+        return swords + jokers + unknowns
     end
 
-    -- ===== FALLBACK: cannot read truth =====
+    -- ===== FALLBACK: can't read the card table -> locate the cards visually =====
+    -- (This is what makes it highlight SOMETHING even on weak executors. We mark
+    --  a sword green / joker red only when the card is revealed enough to tell;
+    --  face-down cards show yellow because they genuinely can't be known here.)
     canReadTruth = false
-    -- Try post-reveal visual read of any cards, but DO NOT pretend face-down cards are known.
     local guiFolder = findGUIFolder()
-    local scanned = {}
-    local function handlePart(part, container)
+    local tagged = {}
+
+    local function tag3D(part, container)
+        if not part or tagged[part] or not part:IsA("BasePart") or not part.Parent then return end
+        tagged[part] = true
         local cls = visualClassify(container or part)
         if cls == true then
             espCard3D(part, SWORD_COLOR, "\xE2\x9A\x94 KEEP"); swords = swords + 1
@@ -689,23 +700,67 @@ scanAndHighlight = function()
             espCard3D(part, UNKNOWN_COLOR, "\xE2\x9D\x93 ?"); unknowns = unknowns + 1
         end
     end
+    local function tagGui(obj, container)
+        if not obj or tagged[obj] or not obj:IsA("GuiObject") or not obj.Parent then return end
+        tagged[obj] = true
+        local cls = visualClassify(container or obj)
+        if cls == true then
+            espCardGui(obj, SWORD_COLOR, "\xE2\x9A\x94 KEEP"); swords = swords + 1
+        elseif cls == false then
+            espCardGui(obj, JOKER_COLOR, "\xF0\x9F\xA4\xA1 BURN"); jokers = jokers + 1
+        else
+            espCardGui(obj, UNKNOWN_COLOR, "\xE2\x9D\x93 ?"); unknowns = unknowns + 1
+        end
+    end
 
+    -- A) The real cards: 3D parts that GUIFolder SurfaceGuis are adorned to.
+    local adornedFront = {}
+    if guiFolder then
+        for _, g in ipairs(guiFolder:GetDescendants()) do
+            if g:IsA("SurfaceGui") and g.Name == "FrontGui"
+                and g.Adornee and g.Adornee:IsA("BasePart") then
+                adornedFront[g.Adornee] = g
+            end
+        end
+        for _, g in ipairs(guiFolder:GetDescendants()) do
+            if g:IsA("SurfaceGui") and g.Adornee and g.Adornee:IsA("BasePart") then
+                tag3D(g.Adornee, adornedFront[g.Adornee] or g.Adornee)
+            end
+        end
+    end
+
+    -- B) 3D card parts under the camera that carry Back/Front guis directly.
     local cam = workspace.CurrentCamera
     if cam then
         for _, d in ipairs(cam:GetDescendants()) do
-            if d:IsA("BasePart") and not scanned[d] then
-                if d:FindFirstChild("BackGui") or d:FindFirstChild("FrontGui")
-                    or (guiFolder ~= nil) then
-                    -- find adorned front gui for this part
-                    local container = d
-                    if guiFolder then
-                        for _, g in ipairs(guiFolder:GetDescendants()) do
-                            if g:IsA("SurfaceGui") and g.Adornee == d and g.Name == "FrontGui" then
-                                container = g; break
-                            end
-                        end
+            if d:IsA("BasePart") and (d:FindFirstChild("BackGui") or d:FindFirstChild("FrontGui")) then
+                tag3D(d, d:FindFirstChild("FrontGui") or d)
+            end
+        end
+    end
+
+    -- C) Same, anywhere in the workspace (older layouts).
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BasePart") and (d:FindFirstChild("BackGui") or d:FindFirstChild("FrontGui")) then
+            tag3D(d, d:FindFirstChild("FrontGui") or d)
+        end
+    end
+
+    -- D) 2D card buttons inside GradeGui: the card-back image, or a Holder's children.
+    do
+        local root = gg:FindFirstChild("GradePlayer") or gg
+        for _, d in ipairs(root:GetDescendants()) do
+            if (d:IsA("ImageButton") or d:IsA("ImageLabel")) and d.Image == CARD_BACK_ASSET then
+                local card = d.Parent
+                if card and card:IsA("GuiObject") then tagGui(card, card) end
+            elseif d.Name == "Holder" and d:IsA("GuiObject") then
+                for _, card in ipairs(d:GetChildren()) do
+                    if card:IsA("GuiObject") and not card:IsA("UIListLayout")
+                        and not card:IsA("UIGridLayout") and not card:IsA("UIPadding") then
+                        local target = card:FindFirstChildWhichIsA("ImageButton", true)
+                            or card:FindFirstChildWhichIsA("TextButton", true) or card
+                        tagGui(target, card)
                     end
-                    handlePart(d, container); scanned[d] = true
                 end
             end
         end
@@ -713,16 +768,19 @@ scanAndHighlight = function()
 
     local total = swords + jokers + unknowns
     local warn
-    if not HAS_ANY_READ then
-        warn = "\xE2\x9A\xA0 Your executor can't read card data (no getgc/getupvalue/getsenv). "
-            .. "Face-down cards CAN'T be known. Yellow = unknown. Use a stronger executor "
-            .. "(Synapse/Script-Ware/Wave/etc.) for reliable sword detection."
+    if total == 0 then
+        warn = HAS_ANY_READ
+            and "No cards found yet. Start the grade / wait for the cards to deal - it will mark them."
+            or  "\xE2\x9A\xA0 No cards found and your executor can't read game memory. Try a stronger executor."
+    elseif unknowns > 0 and swords == 0 and jokers == 0 then
+        warn = "\xE2\x9A\xA0 Cards are face-down. Without memory access they can't be read - YELLOW = unknown, "
+            .. "don't trust it. A getgc/getupvalue executor shows the real sword."
     else
-        warn = "\xE2\x9A\xA0 Card data not found yet. Cards are face-down until the round starts. "
-            .. "Yellow = unknown (don't trust it). It should turn green/red once data loads."
+        warn = "Visual guess (memory unreadable): GREEN=KEEP, RED=BURN. Not 100% reliable; "
+            .. "a getgc/getupvalue executor is."
     end
     setPanel(swords, jokers, unknowns,
-        total > 0 and "Visual only (unreliable)" or "No data",
+        total > 0 and "Visual only" or "No cards found",
         UNKNOWN_COLOR, warn)
     return total
 end
@@ -870,7 +928,7 @@ start()
 _G.GradeRescan = function() resetRound(); return scanWithRetry() end
 
 print("========================================")
-print("[GradeHelper v9.1] loaded")
+print("[GradeHelper v9.2] loaded")
 print("  GREEN \xE2\x9A\x94 = your sword (DON'T burn)")
 print("  RED   \xF0\x9F\xA4\xA1 = joker (safe to burn)")
 print("  YELLOW \xE2\x9D\x93 = unknown (data not readable)")
