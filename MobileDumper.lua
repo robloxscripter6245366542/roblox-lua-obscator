@@ -458,7 +458,6 @@ local function run()
             thisRun = thisRun + 1
             body, block = nil, nil
             if thisRun % CONFIG.YieldEvery == 0 then task.wait() end
-            if thisRun % 2000 == 0 then notify(("Dumping... %d this run (%d/%d total)"):format(thisRun, doneCount + thisRun, #scripts)) end
         end
     end
 
