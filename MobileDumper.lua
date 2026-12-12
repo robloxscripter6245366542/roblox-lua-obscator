@@ -91,7 +91,7 @@ local CONFIG = {
     -- whole thing has to fit in memory to POST it).
     Upload         = true,
     UploadUrl      = "https://0x0.st",
-    UploadCap      = 60000000,   -- ~60 MB max (big dumps are chunked, 9 MB/part)
+    UploadCap      = 250000000,  -- ~250 MB max; chunked at 9 MB/part, so 25+ links
 
     -- Batch = N processes only N NEW scripts per run, then stops and tells
     -- you to run again for the next batch. With Resume, progress is saved to
@@ -185,6 +185,13 @@ local function uploadPaste(text)
         else
             links[#links + 1] = ("part %d/%d: FAILED - %s"):format(n, total, tostring(err))
         end
+        -- Write progress to _LINK.txt after EACH part so links appear as they
+        -- land and nothing is lost if a later part stalls. (writefile_fn and
+        -- CONFIG are in scope here; notify is defined later, so not used.)
+        pcall(writefile_fn, CONFIG.OutputFolder .. "/_LINK.txt",
+            ("CODE SPLIT INTO %d PARTS (open each, copy its text, join in order):\n\n%s%s")
+            :format(total, table.concat(links, "\n"),
+                    n < total and ("\n... uploading part " .. (n + 1) .. "/" .. total) or ""))
         task.wait(1)  -- breathe between uploads
     end
     if not anyOk then
