@@ -709,7 +709,7 @@ GameAP.want         = setting("GameAutoParry", false)
 Clash.HL            = { on = setting("BallHitLogger", true) }   -- Ball Hit Logger (see BALL HIT LOGGER)
 AutoDash.enabled    = setting("AutoDash", false)
 Clash.retOn         = setting("ReturnPreShield", true)
-Clash.rate          = math.clamp(setting("ClashSpeed", 30), 15, 36)
+Clash.rate          = math.clamp(setting("ClashSpeed", 36), 15, 36)
 AutoDash.range      = math.clamp(setting("AutoDashRange", AutoDash.range), 6, 30)
 AutoDash.closing    = math.clamp(setting("AutoDashClosing", AutoDash.closing), 10, 120)
 AutoDash.angle      = math.clamp(setting("AutoDashAngle", AutoDash.angle), 0, 90)
@@ -1008,9 +1008,9 @@ HUD.AutoDash = paragraph(Tabs.Parry, "Auto-Dash Status", "Off")
 -- ============================================
 section(Tabs.Spam, "Auto Spam Status")
 slider(Tabs.Spam, "ClashSpeed", "Clash Speed (blocks/s)",
-    "How fast it blocks during a clash. The game's limiter times you out (can pull you from the match) above "
-        .. "~40/s total, so this is hard-capped at 36 to leave room for dash/abilities. 30 = fastest safe "
-        .. "default; raise toward 36 only if you never dash mid-clash", 15, 36, 1, Clash.rate, function(v)
+    "How fast it blocks during a clash / point-blank (inside their shield). The game's limiter times you out "
+        .. "(can pull you from the match) above ~40/s total, so this is hard-capped at 36: the fastest flash that "
+        .. "stays safely under the limit (peaks ~37/s, leaving room for a dash). Default 36 = max.", 15, 36, 1, Clash.rate, function(v)
     Clash.rate = v
 end)
 toggle(Tabs.Spam, "SmartClash", "Smart Clash Detection",
@@ -2035,10 +2035,10 @@ end
 -- block that lands in each cooldown window do the work. Two send rates:
 --   * lone ball: ~30/s ceiling - one well-timed block per return is all a single
 --     ball needs; it almost never reaches this, so the budget is barely touched.
---   * CLASH: default ~30/s, hard-capped at 36/s (CLASH_SEND_INTERVAL below). The
+--   * CLASH: default 36/s, hard-capped at 36/s (CLASH_SEND_INTERVAL below). The
 --     clash winner is decided server-side and a faster clicker tends to overrun a
---     slower one, so we click as fast as is SAFE - but 36/s + the 2-token burst
---     tops out under 38 in any 1s, leaving >=2/s (>=8/s at the 30 default) of the
+--     slower one, so we click as fast as is SAFE - but the 27.7 ms hard floor
+--     holds the real peak to ~37/s in any 1s (measured), leaving >=3/s of the
 --     40 budget for movement/dash/abilities so they can't tip you over. The sword
 --     cooldown only honours ~3 of these a second anyway; the extra sends are pure
 --     timing insurance so one lands the instant each window opens, NOT an attempt
