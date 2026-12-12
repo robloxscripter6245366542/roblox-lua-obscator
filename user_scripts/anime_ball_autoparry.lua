@@ -2119,6 +2119,13 @@ local function fireBlockRemote(clash, why)
     -- (pointblank_hold: 36/60 held at 200 ms). Scale it with ping so the full
     -- ~38/s can arrive; the token bucket still caps the actual send rate
     -- under the game's ~40/s limiter, so this never floods.
+    -- Headroom term (+5): the pipe depth needed to land one block per frame is
+    -- RTT / frame (e.g. 7.2 at 120 ms / 60 FPS); +5 over the ping term leaves
+    -- slack so a brief reply STALL in a super-fast point-blank clash can't drain
+    -- the pipe and let a return through before a fresh shield lands (the
+    -- pointblank_hold symptom). This does NOT raise the SEND rate - that stays
+    -- floor-capped at 38/s regardless of the cap - so it adds zero limiter risk;
+    -- it only lets more already-sent blocks wait for their reply at once.
     -- Not in a long-range rally (Clash.farRally: no game clash, nobody within
     -- PARTNER_NEAR): there a burst of clash-rate blocks in flight does nothing
     -- for the ball - the opponent's return takes most of a second - but one of
@@ -2130,7 +2137,7 @@ local function fireBlockRemote(clash, why)
         -- (up to 32: with 18 the cap itself slowed a clash at high ping -
         -- 50/s at 350 ms, 40/s at 450 ms - below one block a frame, so frames
         -- went out with no block; 32 keeps one a frame up to ~450 ms)
-        cap = math.clamp(math.ceil((math.max(smoothedPing, currentPing) / 1000) * Clash.rate) + 3, CLASH_INFLIGHT, 32)
+        cap = math.clamp(math.ceil((math.max(smoothedPing, currentPing) / 1000) * Clash.rate) + 5, CLASH_INFLIGHT, 32)
     end
     if Clash.probeSent then cap = cap + 1 end   -- the probe must not take the real block's slot
     if blocksInFlight >= cap then
