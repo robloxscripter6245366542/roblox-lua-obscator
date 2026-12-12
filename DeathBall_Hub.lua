@@ -154,6 +154,28 @@ local Config = {
     BallSkin           = false,       -- recolor the ball locally
     BallSkinColor      = "Red",
 
+    -- Max Parry Spam (fire at exactly the server's live deflect cooldown — the
+    -- true hard limit the server will accept; reads workspace BallDeflectCooldown)
+    MaxSpam            = false,
+    MaxSpamOnlyThreat  = true,         -- only spam while a ball is a live threat (cleaner, stealthier)
+    MaxSpamMarginMs    = 4,            -- tiny slack added to the live cooldown so we never undershoot
+
+    -- Auto Farm (AFK autoplay: parry through the round, then walk to the pad to re-enter)
+    AutoFarm           = false,
+    FarmHumanize       = true,         -- add tiny human-like pauses/wander so it isn't robotic
+    FarmWalkToPad      = true,         -- when in lobby, path to the entry pad to queue
+    FarmRejoinOnDeath  = false,        -- hop to a fresh server if we die (fresh round faster)
+    PadPosition        = nil,          -- Vector3 of the entry pad ("blue thing"); auto-found or set
+
+    -- Boss Farm (enter the event/boss portal and farm the boss with auto-parry)
+    BossFarm           = false,
+    BossAutoEnter      = true,         -- walk into the portal when it's open
+
+    -- Server Hop (generic: continue the farm on AFK-kick / dead/empty server / to find a boss)
+    ServerHop          = false,
+    HopWhenEmptyBelow  = 2,            -- hop if player count drops below this (dead server)
+    HopFindBoss        = false,        -- keep hopping until a boss portal is available
+
     -- Misc
     AntiAFK            = true,
     ToggleUIKey        = Enum.KeyCode.RightShift,
@@ -364,6 +386,18 @@ local function fireDeflect()
     return false
 end
 
+-- The server's live deflect cooldown (seconds). RoundSettings replicates it onto
+-- workspace as "BallDeflectCooldown"; this IS the hard limit on how often a
+-- deflect is accepted, so spamming faster than this just wastes inputs. We read
+-- it live so a round that changes the cooldown is always respected.
+local function serverDeflectCooldown()
+    local v = Workspace:GetAttribute("BallDeflectCooldown")
+    if type(v) == "number" and v > 0 and v < 5 then return v end
+    -- Some rounds expose it as a child value or via RoundSettings; fall back
+    -- to a safe small value so Max Spam still behaves (won't exceed server rate).
+    return 0.1
+end
+
 local function startParryLoop()
     local L = Maid:loop()
     Maid:conn(RunService.Heartbeat:Connect(function()
@@ -372,6 +406,24 @@ local function startParryLoop()
         local S = ParryState
         local minGap = 1 / math.max(1, Config.MaxParryHz)
         local t = now()
+
+        -- Max Parry Spam: fire at EXACTLY the server's live deflect cooldown — the
+        -- real ceiling. Faster than this is rejected, so this is the mathematical
+        -- best a legit input path can do. Keep Human Mode-style jitter off here on
+        -- purpose: this mode is about raw throughput, not stealth (pair with a
+        -- fresh account / private server if you care about the pattern).
+        if Config.MaxSpam then
+            local gap = serverDeflectCooldown() + (Config.MaxSpamMarginMs / 1000)
+            if t - S.lastParry >= gap then
+                if Config.MaxSpamOnlyThreat then
+                    local ball = getBall()
+                    if ball and threatInfo(ball) ~= nil then fireDeflect() end
+                else
+                    fireDeflect()
+                end
+            end
+            return
+        end
 
         -- Spam-on-hold: while the manual key is held, tap at the capped rate.
         if Config.SpamOnHold and S.spamHolding then
@@ -914,6 +966,237 @@ local function startCosmeticsLoop()
     end))
 end
 
+--// ════════════════════════  AUTO FARM / BOSS / HOP  ═════════════════
+-- AFK autoplay. The farm never fires a protected remote: it moves the character
+-- (Humanoid:MoveTo / PathfindingService) and parries through the real input path,
+-- exactly like the manual auto-parry. "Play like a human" = small randomised
+-- pauses + a little wander so movement isn't a dead-straight robot line.
+local TeleportService   = safe(function() return game:GetService("TeleportService") end)
+local PathfindingService= safe(function() return game:GetService("PathfindingService") end)
+
+local Farm = {
+    lastHop      = 0,       -- os.time() of the last teleport attempt (rate-limit)
+    lastStep     = 0,       -- throttle the farm tick
+    lastWander   = 0,
+    walking      = false,
+    padCache     = nil,     -- cached pad part
+    padCacheAt   = 0,
+}
+
+-- Are we alive and controllable?
+local function amAlive()
+    local hum, hrp = getHum()
+    return hum and hrp and hum.Health > 0, hum, hrp
+end
+
+-- "In a round" is observable without hooking the game: a live ball exists and we
+-- can act. During intermission/lobby there is no active ball to deflect.
+local function inRound()
+    return getBall() ~= nil and (amAlive())
+end
+
+-- Find the entry pad (the "blue thing") or the boss portal. We match by name and
+-- prefer a bluish part, and cache the result for a few seconds (workspace scans
+-- are not free). A user-set PadPosition always wins.
+local PAD_WORDS    = { "pad","play","join","queue","enter","start","lobby","spawn","teleport","portal" }
+local PORTAL_WORDS = { "portal","event","boss","beam" }
+local function partMatches(part, words)
+    local n = string.lower(part.Name)
+    for _, w in ipairs(words) do if string.find(n, w, 1, true) then return true end end
+    return false
+end
+local function isBluish(part)
+    local ok, c = pcall(function() return part.Color end)
+    if not ok or not c then return false end
+    return c.B > 0.45 and c.B >= c.R and c.B >= c.G - 0.1
+end
+-- Cached workspace scan (TTL ~1.5s) so calling it every farm tick is cheap.
+local scanCache = {}
+local function scanFor(words, preferBlue)
+    local key = tostring(words)
+    local c = scanCache[key]
+    if c and c.part and c.part.Parent and (now() - c.at) < 1.5 then return c.part end
+    local _, _, hrp = false, nil, select(3, amAlive())
+    local myPos = hrp and hrp.Position
+    local best, bestScore
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("BasePart") and partMatches(d, words) then
+            local score = 0
+            if preferBlue and isBluish(d) then score = score + 100 end
+            if myPos then score = score - (d.Position - myPos).Magnitude / 100 end
+            if not bestScore or score > bestScore then best, bestScore = d, score end
+        end
+    end
+    scanCache[key] = { part = best, at = now() }
+    return best
+end
+local function findPad()
+    if typeof(Config.PadPosition) == "Vector3" then return nil, Config.PadPosition end
+    if Farm.padCache and Farm.padCache.Parent then return Farm.padCache, Farm.padCache.Position end
+    if now() - Farm.padCacheAt > 3 then
+        Farm.padCacheAt = now()
+        Farm.padCache = scanFor(PAD_WORDS, true)
+    end
+    if Farm.padCache then return Farm.padCache, Farm.padCache.Position end
+    return nil, nil
+end
+
+-- Walk toward a world position. Tries real pathfinding; falls back to a straight
+-- MoveTo. Humanised with a small random target offset so it isn't a perfect line.
+local function walkTo(pos, humanize)
+    local alive, hum, hrp = amAlive()
+    if not alive or not pos then return false end
+    if humanize then
+        pos = pos + Vector3.new((math.random()-0.5)*3, 0, (math.random()-0.5)*3)
+    end
+    local waypoints
+    if PathfindingService then
+        local path = safe(function() return PathfindingService:CreatePath({
+            AgentRadius = 2, AgentHeight = 5, AgentCanJump = true }) end)
+        if path then
+            local ok = pcall(function() path:ComputeAsync(hrp.Position, pos) end)
+            if ok and path.Status == Enum.PathStatus.Success then
+                waypoints = path:GetWaypoints()
+            end
+        end
+    end
+    if waypoints and #waypoints > 1 then
+        for i = 2, math.min(#waypoints, 6) do           -- a few steps per walk; loop re-paths
+            local wp = waypoints[i]
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+            end
+            pcall(function() hum:MoveTo(wp.Position) end)
+            local reached = hum.MoveToFinished:Wait()
+            if not reached then break end
+            if not (Config.AutoFarm or Config.BossFarm) then break end
+        end
+    else
+        pcall(function() hum:MoveTo(pos) end)
+    end
+    return true
+end
+
+-- Non-yielding wrapper: the farm loop runs inside Heartbeat, which must never
+-- block, so the actual walking (which yields on ComputeAsync / MoveToFinished)
+-- happens in a guarded background thread. One walk at a time.
+local function beginWalk(pos, humanize)
+    if Farm.walking then return end
+    Farm.walking = true
+    local th
+    th = task.spawn(function()
+        safe(function() walkTo(pos, humanize) end)
+        Farm.walking = false
+    end)
+    Maid:thread(th)
+end
+
+-- Generic server hop: move to a DIFFERENT public server of this same game so the
+-- farm keeps going (dead/empty server, or hunting a boss). Best-effort — tries a
+-- specific instance from the public list, then a plain re-teleport. Not a staff
+-- evader: it never inspects who is in the server.
+local function hopServer()
+    if not TeleportService then return end
+    if os.time() - Farm.lastHop < 12 then return end     -- never spam teleports
+    Farm.lastHop = os.time()
+    if _G.__DBHub_Notify then _G.__DBHub_Notify("Server Hop", "Finding a fresh server…", 2) end
+    local placeId = game.PlaceId
+    local hopped = false
+    -- 1) pick a specific instance from the public server list
+    pcall(function()
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(placeId)
+        local raw = game:HttpGet(url)
+        local HttpService = game:GetService("HttpService")
+        local data = HttpService:JSONDecode(raw)
+        if data and data.data then
+            for _, s in ipairs(data.data) do
+                if s.playing and s.maxPlayers and s.playing < s.maxPlayers and s.id ~= game.JobId then
+                    TeleportService:TeleportToPlaceInstance(placeId, s.id, LocalPlayer)
+                    hopped = true
+                    break
+                end
+            end
+        end
+    end)
+    -- 2) fallback: plain teleport (Roblox matchmakes us into some server)
+    if not hopped then
+        pcall(function() TeleportService:Teleport(placeId, LocalPlayer) end)
+    end
+end
+
+-- The farm itself: self-contained parrying + state machine. Runs at ~6 Hz.
+local function startFarmLoop()
+    local L = Maid:loop()
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive then return end
+        if not (Config.AutoFarm or Config.BossFarm) then Farm.walking = false return end
+        if now() - Farm.lastStep < 0.16 then return end
+        Farm.lastStep = now()
+
+        -- 1) Always parry incoming threats through the real input path, at the
+        --    server's live cooldown — this is what actually "plays" the match.
+        local ball = getBall()
+        if ball and threatInfo(ball) ~= nil then
+            local gap = serverDeflectCooldown() + 0.004
+            if now() - ParryState.lastParry >= gap then fireDeflect() end
+        end
+
+        local alive, hum, hrp = amAlive()
+
+        -- 2) Dead? Optionally hop to a fresh server to get into a new round fast.
+        if not alive then
+            if Config.FarmRejoinOnDeath and Config.ServerHop then hopServer() end
+            return
+        end
+
+        -- 3) Boss farm takes priority: if a portal is open, walk into it.
+        if Config.BossFarm and Config.BossAutoEnter then
+            local portal = scanFor(PORTAL_WORDS, false)
+            if portal and not inRound() then
+                beginWalk(portal.Position, Config.FarmHumanize)
+                return
+            end
+        end
+
+        -- 4) Between rounds (no active ball): walk to the entry pad to re-queue.
+        if Config.AutoFarm and Config.FarmWalkToPad and not inRound() then
+            local _, padPos = findPad()
+            if padPos then
+                beginWalk(padPos, Config.FarmHumanize)
+            end
+            return
+        end
+
+        -- 5) In a round: small human-like wander between parries so we aren't a
+        --    statue. Light and infrequent — never interferes with a parry.
+        if Config.AutoFarm and Config.FarmHumanize and inRound() and hrp then
+            if now() - Farm.lastWander > 2.5 + math.random() * 2 then
+                Farm.lastWander = now()
+                local off = Vector3.new((math.random()-0.5)*14, 0, (math.random()-0.5)*14)
+                pcall(function() hum:MoveTo(hrp.Position + off) end)
+            end
+        end
+    end))
+end
+
+-- Server-hop watchdog (generic): hop when the server is effectively dead, or when
+-- hunting a boss and none is available here. Checked slowly (every ~8s).
+local function startServerHopLoop()
+    local L = Maid:loop()
+    local lastCheck = 0
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.ServerHop then return end
+        if now() - lastCheck < 8 then return end
+        lastCheck = now()
+        local count = #Players:GetPlayers()
+        if count < math.max(1, Config.HopWhenEmptyBelow) then hopServer() return end
+        if Config.HopFindBoss then
+            local portal = scanFor(PORTAL_WORDS, false)
+            if not portal and not inRound() then hopServer() end
+        end
+    end))
+end
+
 --// ══════════════════════════════  UNLOAD  ═══════════════════════════
 local WindowRef           -- forward decl so Unload can close it
 local function Unload()
@@ -983,7 +1266,7 @@ local function runHeadless(reason)
     if getgenv then getgenv().DeathBallHub_Config = Config end
     makeKillButton()
     startParryLoop(); startESPLoop(); startMovementLoops(); startVisualLoops(); startAntiAFK()
-    startNoCooldownLoop(); startCosmeticsLoop()
+    startNoCooldownLoop(); startCosmeticsLoop(); startFarmLoop(); startServerHopLoop()
     if getgenv then
         local g = getgenv(); g.DeathBallHub_Loaded = true; g.DeathBallHub_Unload = Unload
     end
@@ -1092,6 +1375,18 @@ Toggle(Combat, { name = "Infinite Block (No Cooldown)",
     description = "Block as fast as the game allows (removes our throttle + client cooldown gate)",
     value = false, callback = function(v) Config.InfBlock = v end })
 
+Section(Combat, "Max Parry Spam")
+Text(Combat, { name = "The real max",
+    title = "The real max",
+    body  = "The ceiling is the SERVER's deflect cooldown (workspace BallDeflectCooldown), read live each round. Max Spam fires at exactly that cadence — faster is physically rejected, so this is the mathematical best a legit input path can reach. It's raw throughput, not stealth: a perfect machine-gun block is the biggest auto-parry tell, so use it on a private server / throwaway if detection matters.",
+    content = "Fires at exactly the server's live deflect cooldown — the true max. Raw speed, not stealth." })
+Toggle(Combat, { name = "Max Parry Spam",
+    description = "Deflect at exactly the server's live cooldown (the hard ceiling)",
+    value = false, callback = function(v) Config.MaxSpam = v end })
+Toggle(Combat, { name = "Spam Only When Threatened",
+    description = "Only machine-gun while a ball is actually closing on you (cleaner)",
+    value = true, callback = function(v) Config.MaxSpamOnlyThreat = v end })
+
 Section(Combat, "Stealth (Anti-Cheat)")
 Text(Combat, { name = "How detection works",
     title = "How detection works",
@@ -1183,6 +1478,61 @@ Toggle(Vis, { name = "Full Bright", value = false, callback = function(v) Config
 Toggle(Vis, { name = "Remove Particles (FPS)", description = "Disable others' hit particles",
     value = false, callback = function(v) Config.RemoveParticles = v end })
 
+-- ── FARM TAB ────────────────────────────────────────────────────────
+local FarmTab = Tab("Farm", 7733955511)
+Text(FarmTab, { name = "How the farm works",
+    title = "How the farm works",
+    body  = "AFK autoplay. It parries incoming balls through the real input path (same as auto-parry), and between rounds it walks to the entry pad to re-queue. Movement uses Humanoid:MoveTo / pathfinding — no teleport-to-win, no protected remotes. Humanize adds small pauses and wander so it doesn't look like a frozen bot. If the pad isn't auto-found, stand on it and press \"Set Pad = My Position\".",
+    content = "AFK autoplay: parries the round, then walks to the pad to re-queue. Real movement + real input only." })
+
+Section(FarmTab, "Auto Farm")
+Toggle(FarmTab, { name = "Auto Farm", description = "Play matches automatically while AFK",
+    value = false, callback = function(v) Config.AutoFarm = v end })
+Toggle(FarmTab, { name = "Walk To Pad Between Rounds",
+    description = "Path to the entry pad (the blue thing) to re-queue",
+    value = true, callback = function(v) Config.FarmWalkToPad = v end })
+Toggle(FarmTab, { name = "Humanize", description = "Small pauses + wander so it isn't a robotic statue",
+    value = true, callback = function(v) Config.FarmHumanize = v end })
+Button(FarmTab, { name = "Set Pad = My Position",
+    description = "Stand on the entry pad, then press this to lock it in",
+    callback = function()
+        local _, hrp = getHum()
+        if hrp then
+            Config.PadPosition = hrp.Position
+            if _G.__DBHub_Notify then _G.__DBHub_Notify("Farm", "Pad set to your position.", 3) end
+        end
+    end })
+Button(FarmTab, { name = "Clear Pad (auto-detect)",
+    callback = function()
+        Config.PadPosition = nil
+        if _G.__DBHub_Notify then _G.__DBHub_Notify("Farm", "Pad cleared — auto-detecting.", 3) end
+    end })
+
+Section(FarmTab, "Boss Farm")
+Text(FarmTab, { name = "Boss info",
+    title = "Boss info",
+    body  = "Death Ball has a boss/event mode (CursedSpirit, Ryuk, TheStatue, VillainMech, WitchSisters…) entered through a portal — \"follow the red beam to the portal\". With Boss Farm on, when a portal is open the farm walks into it and parries the boss. Bosses only appear during events / when the portal is open; use Server Hop → Find Boss to search servers for an open one.",
+    content = "Enters the boss portal when open and parries the boss. Bosses need an open portal (events)." })
+Toggle(FarmTab, { name = "Boss Farm", description = "Enter the boss portal and farm the boss",
+    value = false, callback = function(v) Config.BossFarm = v end })
+Toggle(FarmTab, { name = "Auto-Enter Portal", value = true,
+    callback = function(v) Config.BossAutoEnter = v end })
+
+Section(FarmTab, "Server Hop")
+Text(FarmTab, { name = "Server hop note",
+    title = "Server hop note",
+    body  = "Hops you to a fresh server of the same game so the farm keeps going — when the server is dead/empty, when you die (if enabled), or to hunt an open boss portal. It never checks WHO is in a server; it only looks at player count and whether a boss is available.",
+    content = "Hops to a fresh server to keep farming (dead server / on death / to find a boss). Doesn't inspect who's present." })
+Toggle(FarmTab, { name = "Server Hop", description = "Allow the farm to change servers",
+    value = false, callback = function(v) Config.ServerHop = v end })
+Toggle(FarmTab, { name = "Hop On Death", description = "Jump to a fresh server when you die (needs Server Hop)",
+    value = false, callback = function(v) Config.FarmRejoinOnDeath = v end })
+Toggle(FarmTab, { name = "Hop To Find Boss", description = "Keep hopping until a boss portal is open (needs Server Hop)",
+    value = false, callback = function(v) Config.HopFindBoss = v end })
+Slider(FarmTab, { name = "Hop If Players Below", range = { 1, 12 }, increment = 1, value = 2, suffix = " players",
+    callback = function(v) Config.HopWhenEmptyBelow = v end })
+Button(FarmTab, { name = "Hop Now", callback = function() pcall(hopServer) end })
+
 -- ── SKINS TAB ───────────────────────────────────────────────────────
 local Skins = Tab("Skins", 10723379683)
 Text(Skins, { name = "About skins",
@@ -1272,6 +1622,8 @@ startVisualLoops()
 startAntiAFK()
 startNoCooldownLoop()
 startCosmeticsLoop()
+startFarmLoop()
+startServerHopLoop()
 
 if getgenv then
     local g = getgenv()
