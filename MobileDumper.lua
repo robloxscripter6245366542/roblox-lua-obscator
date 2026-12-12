@@ -137,8 +137,8 @@ local function uploadPaste(text)
     if not http_request_fn then return nil, "no http request function on this executor" end
     local UA = "Mozilla/5.0 (MobileDumper)"
 
-    -- POST one piece of raw text; returns a raw URL or (nil, errorString).
-    local function postPaste(chunk)
+    -- POST one piece of raw text once; returns a raw URL or (nil, errorString).
+    local function postOnce(chunk)
         local ok, res = pcall(http_request_fn, {
             Url = "https://api.pastes.dev/post", Method = "POST",
             Headers = { ["Content-Type"] = "text/plain", ["User-Agent"] = UA },
@@ -154,26 +154,43 @@ local function uploadPaste(text)
         end
         return nil, "pastes.dev: " .. tostring(code or b)
     end
+    -- ...with up to 3 tries, since a single request can flake on mobile.
+    local function postPaste(chunk)
+        local url, err
+        for attempt = 1, 3 do
+            url, err = postOnce(chunk)
+            if url then return url end
+            task.wait(2)
+        end
+        return nil, err
+    end
 
     -- Fits in one paste.
     if #text <= PASTE_MAX then
         return postPaste(text)
     end
 
-    -- Too big: split into <=PASTE_MAX parts, upload each, return all links.
+    -- Too big: split into <=PASTE_MAX parts and upload each. Collect EVERY
+    -- part's result (success or failure) so a single bad part never discards
+    -- the links that did work - the caller gets all usable links regardless.
     local links = {}
     local total = math.ceil(#text / PASTE_MAX)
-    local n = 0
+    local n, anyOk = 0, false
     for i = 1, #text, PASTE_MAX do
         n = n + 1
         local url, err = postPaste(text:sub(i, i + PASTE_MAX - 1))
-        if not url then
-            return nil, ("part %d/%d failed: %s"):format(n, total, tostring(err))
+        if url then
+            links[#links + 1] = ("part %d/%d: %s"):format(n, total, url)
+            anyOk = true
+        else
+            links[#links + 1] = ("part %d/%d: FAILED - %s"):format(n, total, tostring(err))
         end
-        links[#links + 1] = ("part %d/%d: %s"):format(n, total, url)
-        task.wait()  -- breathe between uploads
+        task.wait(1)  -- breathe between uploads
     end
-    -- Multiple links: caller detects the newline and labels it as split.
+    if not anyOk then
+        return nil, "all parts failed: " .. (links[1] or "unknown")
+    end
+    -- Multi-line result: caller detects the newline and labels it as split.
     return table.concat(links, "\n")
 end
 
