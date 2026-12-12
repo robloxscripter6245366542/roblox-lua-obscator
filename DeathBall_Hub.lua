@@ -96,13 +96,17 @@ local Config = {
     ParryMode          = "Smart",     -- "Smart" | "Attribute" | "Velocity" | "Distance"
     OnlyWhenTargeted   = true,        -- only parry when the ball targets ME
     PingPrediction     = true,        -- add live ping to the deflect window
-    ExtraBufferMs      = 30,          -- extra lead time (ms) on top of ping
+    ExtraBufferMs      = 30,          -- base lead time (ms) before impact to fire
     HitDistance        = 18,          -- studs, used by Distance mode / as a safety net
     MaxParryHz         = 18,          -- max deflect attempts per second (cooldown)
-    Humanizer          = false,       -- tiny random jitter so timing isn't robotic
-    HumanizerMaxMs     = 12,
     NotifyOnParry      = false,
     VelocityAngle      = 16,          -- deg; "directness" cone — lower = more patient, only dead-on shots
+
+    -- Stealth / anti-cheat (Death Ball detects "Cheating:Auto Parry" server-side
+    -- by timing statistics, so we make the behaviour look human instead)
+    HumanMode          = true,        -- randomize reaction timing (defeats "too consistent")
+    ReactionSpreadMs   = 70,          -- fire anywhere in this spread before the lead point
+    MissChancePct      = 0,           -- % of approaches to deliberately skip (3-8 = stealthier)
 
     -- Manual
     ManualParryKey     = Enum.KeyCode.E,
@@ -145,9 +149,16 @@ local Config = {
 
 --// ────────────────  PING-AWARE PARRY STATE/HELPERS  ─────────────────
 local ParryState = {
-    lastParry = 0,
-    ball      = nil,     -- cached BasePart
-    ballOk    = 0,       -- last time cached ball was validated
+    lastParry    = 0,
+    ball         = nil,   -- cached BasePart
+    ballOk       = 0,     -- last time cached ball was validated
+    -- per-approach humanized plan
+    committed    = false, -- we have scheduled a parry for the current approach
+    fireAt       = 0,     -- os.clock time to actually press
+    willMiss     = false, -- this approach is a deliberate (human-like) miss
+    firedApproach= false, -- already handled this approach; wait for ball to leave
+    approachBall = nil,   -- the ball instance of the current approach
+    spamHolding  = false, -- manual parry key currently held (spam-on-hold)
 }
 
 -- Is this instance plausibly the game ball?
@@ -266,101 +277,146 @@ end
 -- PATIENT + DIRECT philosophy (not proximity-based):
 --   We never block just because the ball is physically close. A ball that
 --   bounces off a wall and drifts past you is NOT coming at you, so we hold.
---   We only deflect when the ball is genuinely CLOSING straight at you
---   (its velocity points at your root within a tight cone) AND it will arrive
---   inside the timing window (ping + lead). When the ball is actively
---   targeting you (homing), the cone is relaxed because a homing ball curves
---   in — but it must still be closing and within the window.
-local function shouldParry(ball)
+--   A ball is a "threat" only when it is genuinely CLOSING straight at you
+--   (its velocity points at your root within a tight cone). When it is actively
+--   targeting you (homing) the cone is relaxed, because a homing ball curves in.
+--
+-- threatInfo() returns the time-to-impact (seconds) if the ball is a real,
+-- direct, closing threat, else nil. It does NOT decide WHEN to press — the
+-- loop does that, so it can schedule a human-like reaction time.
+local function threatInfo(ball)
     local char = LocalPlayer.Character
     local hrp  = char and char:FindFirstChild("HumanoidRootPart")
     local hum  = char and char:FindFirstChildOfClass("Humanoid")
-    if not (hrp and hum) or hum.Health <= 0 then return false end
-    if not ball then return false end
+    if not (hrp and hum) or hum.Health <= 0 then return nil end
+    if not ball then return nil end
 
-    local mode    = Config.ParryMode
-    local tState  = getBallTargetState(ball)        -- "me" | "other" | "unknown"
+    local mode   = Config.ParryMode
+    local tState = getBallTargetState(ball)          -- "me" | "other" | "unknown"
 
     -- Aimed at someone else? Never waste the parry on their ball/bounce.
-    if Config.OnlyWhenTargeted and tState == "other" then return false end
+    if Config.OnlyWhenTargeted and tState == "other" then return nil end
 
     local ballPos = ball.Position
     local myPos   = hrp.Position
     local toMe    = myPos - ballPos
     local dist    = toMe.Magnitude
-    if dist < 0.1 then return true end
+    if dist < 0.1 then return 0 end
     local dir     = toMe.Unit
 
     -- Legacy opt-in: pure distance (NOT recommended — causes random blocks).
     if mode == "Distance" then
-        return dist <= Config.HitDistance
+        if dist <= Config.HitDistance then return 0 end
+        return nil
     end
 
     -- Need real motion. A still/near ball is not "coming to you" — be patient.
     local vel   = safe(function() return ball.AssemblyLinearVelocity end) or Vector3.zero
     local speed = vel.Magnitude
-    if speed < 1 then return false end
+    if speed < 1 then return nil end
 
     -- Closing speed = how fast the ball is actually approaching YOU.
     -- <= 0 means it's moving away or sideways (e.g. a wall-bounce passing by).
     local closing = vel:Dot(dir)
-    if closing <= 0 then return false end
+    if closing <= 0 then return nil end
 
     -- Directness: 1.0 = dead-on at your root. Lower cone = more patient.
-    local align = vel.Unit:Dot(dir)
+    local align   = vel.Unit:Dot(dir)
     local coneDeg = Config.VelocityAngle
     if tState == "me" then
-        -- homing at us: allow for curve, but still require a real approach
-        coneDeg = math.max(coneDeg, 42)
+        coneDeg = math.max(coneDeg, 42)   -- homing: allow for curve
     end
     if mode == "Attribute" then
-        -- trust the game's targeting: only parry a ball locked onto ME
-        if tState ~= "me" then return false end
+        if tState ~= "me" then return nil end   -- trust the game's targeting
         coneDeg = math.max(coneDeg, 55)
     elseif mode == "Velocity" then
-        -- ignore attributes entirely; geometry only
-        coneDeg = Config.VelocityAngle
+        coneDeg = Config.VelocityAngle            -- geometry only
     end
-    if align < math.cos(math.rad(coneDeg)) then return false end
+    if align < math.cos(math.rad(coneDeg)) then return nil end
 
-    -- Patience: only fire in the last moment before it reaches you.
-    local timeToImpact = dist / closing
-    local window = (Config.ExtraBufferMs / 1000)
-    if Config.PingPrediction then window = window + getPing() end
-    return timeToImpact <= window
+    return dist / closing     -- time to impact (s)
 end
 
--- Auto-parry loop (Heartbeat, throttled by MaxParryHz).
+-- Auto-parry loop (Heartbeat). Human-like: one parry per approach, fired at a
+-- randomized moment before impact (never frame-perfect, never 100% consistent),
+-- with an optional deliberate miss — the behaviour Death Ball's statistical
+-- "Cheating:Auto Parry" detector looks for is exactly consistency, so we avoid it.
+local function fireDeflect()
+    if doDeflect() then
+        ParryState.lastParry = now()
+        if Config.NotifyOnParry and _G.__DBHub_Notify then
+            _G.__DBHub_Notify("Parry", "Deflected", 0.6)
+        end
+        return true
+    end
+    return false
+end
+
 local function startParryLoop()
     local L = Maid:loop()
     Maid:conn(RunService.Heartbeat:Connect(function()
         if not L.alive then return end
-        if not (Config.AutoParry or Config.SpamOnHold) then return end
 
+        local S = ParryState
         local minGap = 1 / math.max(1, Config.MaxParryHz)
-        if now() - ParryState.lastParry < minGap then return end
+        local t = now()
+
+        -- Spam-on-hold: while the manual key is held, tap at the capped rate.
+        if Config.SpamOnHold and S.spamHolding then
+            if t - S.lastParry >= minGap then fireDeflect() end
+            return
+        end
+        if not Config.AutoParry then
+            S.committed, S.firedApproach, S.approachBall = false, false, nil
+            return
+        end
 
         local ball = getBall()
+        -- New ball instance => this is a fresh approach.
+        if ball ~= S.approachBall then
+            S.approachBall  = ball
+            S.committed     = false
+            S.firedApproach = false
+        end
         if not ball then return end
 
-        local fire = false
-        if Config.SpamOnHold then
-            fire = true
-        elseif Config.AutoParry then
-            fire = shouldParry(ball)
-        end
-        if not fire then return end
+        local tti = threatInfo(ball)          -- nil if not a genuine threat
 
-        if Config.Humanizer then
-            local jit = math.random(0, Config.HumanizerMaxMs) / 1000
-            if jit > 0 then task.wait(jit) end
+        if not tti then
+            -- Threat cleared (ball left / not aimed at us): re-arm for next time.
+            S.committed     = false
+            S.firedApproach = false
+            return
         end
 
-        if doDeflect() then
-            ParryState.lastParry = now()
-            if Config.NotifyOnParry and _G.__DBHub_Notify then
-                _G.__DBHub_Notify("Parry", "Deflected", 0.6)
-            end
+        -- Lead = base buffer (+ ping). We aim to press this long before impact.
+        local lead = Config.ExtraBufferMs / 1000
+        if Config.PingPrediction then lead = lead + getPing() end
+
+        -- How human do we make it? spread = random slice we can fire within.
+        local spread = (Config.HumanMode and Config.ReactionSpreadMs or 0) / 1000
+
+        -- Only start planning once the ball is close enough that a human could
+        -- plausibly be reacting (lead + the reaction spread + a little slack).
+        local armWindow = lead + spread + 0.03
+
+        if not S.committed and not S.firedApproach and tti <= armWindow
+           and (t - S.lastParry) >= minGap then
+            S.committed = true
+            -- impact time, then back off by the lead and a random slice of spread
+            local impactAt = t + tti
+            S.fireAt   = impactAt - lead - (math.random() * spread)
+            if S.fireAt < t then S.fireAt = t end        -- never later than now
+            -- deliberate human-like miss?
+            S.willMiss = Config.HumanMode
+                and Config.MissChancePct > 0
+                and (math.random(1, 100) <= Config.MissChancePct)
+        end
+
+        if S.committed and t >= S.fireAt then
+            S.committed     = false
+            S.firedApproach = true           -- one decision per approach
+            if not S.willMiss then fireDeflect() end
         end
     end))
 end
@@ -500,23 +556,31 @@ local function updatePlayerESP()
                         end
                     end
                     -- Highlight chams
-                    local wantHL = Config.ESP_Highlight
-                        or (Config.ESP_TargetGlow and getBallTarget(getBall()) == plr)
+                    local glow   = (Config.ESP_TargetGlow and getBallTarget(getBall()) == plr)
+                    local wantHL = Config.ESP_Highlight or glow
+                    -- Drop a stale highlight (its character respawned, so the old
+                    -- Highlight was destroyed with it — a stale ref would error).
+                    if e.highlight and e.highlight.Parent ~= char then
+                        safe(function() e.highlight:Destroy() end)
+                        e.highlight = nil
+                    end
                     if wantHL and char then
                         if not e.highlight then
-                            e.highlight = Instance.new("Highlight")
-                            e.highlight.FillTransparency = 0.5
-                            e.highlight.OutlineTransparency = 0
-                            e.highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                            e.highlight.Parent = char
+                            local hl = Instance.new("Highlight")
+                            hl.FillTransparency = 0.5
+                            hl.OutlineTransparency = 0
+                            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                            hl.Parent = char
+                            e.highlight = hl
                         end
-                        e.highlight.Adornee = char
-                        e.highlight.Enabled = true
-                        local glow = (Config.ESP_TargetGlow and getBallTarget(getBall()) == plr)
-                        e.highlight.FillColor    = glow and Color3.fromRGB(255,0,0) or col
-                        e.highlight.OutlineColor = glow and Color3.fromRGB(255,255,0) or col
+                        pcall(function()
+                            e.highlight.Adornee = char
+                            e.highlight.Enabled = true
+                            e.highlight.FillColor    = glow and Color3.fromRGB(255,0,0) or col
+                            e.highlight.OutlineColor = glow and Color3.fromRGB(255,255,0) or col
+                        end)
                     elseif e.highlight then
-                        e.highlight.Enabled = false
+                        pcall(function() e.highlight.Enabled = false end)
                     end
                 end
             end
@@ -534,26 +598,35 @@ end
 local function updateBallESP()
     local ball = getBall()
     if not (Config.BallESP or Config.BallChams) or not ball then
-        if ballHL then ballHL.Enabled = false end
-        if ballBillboard then ballBillboard.Enabled = false end
+        if ballHL then pcall(function() ballHL.Enabled = false end) end
+        if ballBillboard then pcall(function() ballBillboard.Enabled = false end) end
         return
+    end
+    -- Drop a stale highlight (previous ball despawned → old Highlight destroyed).
+    if ballHL and ballHL.Parent ~= ball then
+        safe(function() ballHL:Destroy() end); ballHL = nil
     end
     if not ballHL then
         ballHL = Instance.new("Highlight")
-        ballHL.FillTransparency = Config.BallChams and 0.25 or 0.6
         ballHL.OutlineTransparency = 0
         ballHL.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        ballHL.Parent = ball
     end
-    ballHL.Adornee = ball
-    ballHL.Parent = ball
-    ballHL.Enabled = true
-    local tgt = getBallTarget(ball)
+    local tgt  = getBallTarget(ball)
     local mine = (tgt == LocalPlayer)
-    ballHL.FillColor    = mine and Color3.fromRGB(255,0,0) or Color3.fromRGB(80,160,255)
-    ballHL.OutlineColor = mine and Color3.fromRGB(255,255,0) or Color3.fromRGB(255,255,255)
-    ballHL.FillTransparency = Config.BallChams and 0.25 or 0.6
+    pcall(function()
+        ballHL.Adornee = ball
+        ballHL.Enabled = true
+        ballHL.FillColor    = mine and Color3.fromRGB(255,0,0) or Color3.fromRGB(80,160,255)
+        ballHL.OutlineColor = mine and Color3.fromRGB(255,255,0) or Color3.fromRGB(255,255,255)
+        ballHL.FillTransparency = Config.BallChams and 0.25 or 0.6
+    end)
 
     if Config.BallESP then
+        -- Drop a stale billboard (its ball despawned).
+        if ballBillboard and ballBillboard.Parent ~= ball then
+            safe(function() ballBillboard:Destroy() end); ballBillboard = nil; ballLabel = nil
+        end
         if not ballBillboard then
             ballBillboard = Instance.new("BillboardGui")
             ballBillboard.Size = UDim2.fromOffset(170, 20)
@@ -567,19 +640,21 @@ local function updateBallESP()
             ballLabel.TextStrokeTransparency = 0
             ballLabel.TextColor3 = Color3.new(1,1,1)
             ballLabel.Parent = ballBillboard
+            ballBillboard.Parent = ball
         end
-        ballBillboard.Adornee = ball
-        ballBillboard.Parent = ball
-        ballBillboard.Enabled = true
-        local char = LocalPlayer.Character
-        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-        local d = hrp and math.floor((ball.Position - hrp.Position).Magnitude) or 0
-        local spd = math.floor((safe(function() return ball.AssemblyLinearVelocity.Magnitude end) or 0))
-        local who = tgt and (tgt.DisplayName ~= "" and tgt.DisplayName or tgt.Name) or "—"
-        ballLabel.Text = string.format("BALL  %dm  |  %d spd\n→ %s", d, spd, who)
-        ballLabel.TextColor3 = mine and Color3.fromRGB(255,90,90) or Color3.fromRGB(120,200,255)
+        pcall(function()
+            ballBillboard.Adornee = ball
+            ballBillboard.Enabled = true
+            local char = LocalPlayer.Character
+            local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+            local d = hrp and math.floor((ball.Position - hrp.Position).Magnitude) or 0
+            local spd = math.floor((safe(function() return ball.AssemblyLinearVelocity.Magnitude end) or 0))
+            local who = tgt and (tgt.DisplayName ~= "" and tgt.DisplayName or tgt.Name) or "—"
+            ballLabel.Text = string.format("BALL  %dm  |  %d spd\n→ %s", d, spd, who)
+            ballLabel.TextColor3 = mine and Color3.fromRGB(255,90,90) or Color3.fromRGB(120,200,255)
+        end)
     elseif ballBillboard then
-        ballBillboard.Enabled = false
+        pcall(function() ballBillboard.Enabled = false end)
     end
 end
 
@@ -639,7 +714,6 @@ end
 
 --// ════════════════════════════  VISUALS  ════════════════════════════
 local savedFOV = Camera.FieldOfView
-local fbStore  = nil
 local function startVisualLoops()
     local L = Maid:loop()
     Maid:conn(RunService.RenderStepped:Connect(function()
@@ -659,9 +733,13 @@ local function startVisualLoops()
             end)
         end
     end))
-    -- Remove others' particle spam for FPS (never touches our own character)
+    -- Remove others' particle spam for FPS (never touches our own character).
+    -- Throttled to ~3x/sec so we don't walk every workspace descendant per frame.
+    local lastSweep = 0
     Maid:conn(RunService.Heartbeat:Connect(function()
         if not L.alive or not Config.RemoveParticles then return end
+        if now() - lastSweep < 0.33 then return end
+        lastSweep = now()
         local myChar = LocalPlayer.Character
         for _, d in ipairs(Workspace:GetDescendants()) do
             if (d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke") or d:IsA("Fire")) then
@@ -716,10 +794,16 @@ local function makeKillButton()
     gui.ResetOnSpawn = false
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.DisplayOrder = 9999
+    -- Hide from the game's GUI scanners: prefer the executor hidden container,
+    -- and protect it from CoreGui enumeration where the executor supports it.
     pcall(function()
         gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
     end)
     if not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+    pcall(function()
+        local protect = (syn and syn.protect_gui) or protect_gui
+        if protect then protect(gui) end
+    end)
     _G.__DBHub_KillGui = gui
 
     local btn = Instance.new("TextButton")
@@ -845,11 +929,21 @@ Slider(Combat, { name = "Directness Cone",
     range = { 4, 60 }, increment = 1, value = 16, suffix = "°",
     callback = function(v) Config.VelocityAngle = v end })
 
-Section(Combat, "Humanizer / Feedback")
-Toggle(Combat, { name = "Humanizer", description = "Tiny random delay so timing isn't robotic",
-    value = false, callback = function(v) Config.Humanizer = v end })
-Slider(Combat, { name = "Humanizer Max", range = { 1, 60 }, increment = 1, value = 12, suffix = "ms",
-    callback = function(v) Config.HumanizerMaxMs = v end })
+Section(Combat, "Stealth (Anti-Cheat)")
+Text(Combat, { name = "How detection works",
+    title = "How detection works",
+    body  = "Death Ball flags auto-parry server-side by TIMING STATISTICS (reaction too fast, timing too consistent, 100% success). Human Mode randomizes timing and can skip a few parries so it blends in. It can't disable the anti-cheat — nothing client-side can — it only keeps you under the threshold.",
+    content = "Death Ball detects auto-parry by timing statistics. Human Mode randomizes timing to stay under the threshold (it can't disable the anti-cheat)." })
+Toggle(Combat, { name = "Human Mode", description = "Randomize reaction timing so parries aren't robotically consistent",
+    value = true, callback = function(v) Config.HumanMode = v end })
+Slider(Combat, { name = "Reaction Spread",
+    description = "Randomness in when the parry fires. Higher = more human / more varied.",
+    range = { 0, 160 }, increment = 5, value = 70, suffix = "ms",
+    callback = function(v) Config.ReactionSpreadMs = v end })
+Slider(Combat, { name = "Miss Chance",
+    description = "Deliberately skip this %% of parries. 3-8%% looks human; 0 = never miss.",
+    range = { 0, 25 }, increment = 1, value = 0, suffix = "%",
+    callback = function(v) Config.MissChancePct = v end })
 Toggle(Combat, { name = "Notify On Parry", value = false,
     callback = function(v) Config.NotifyOnParry = v end })
 
@@ -947,9 +1041,9 @@ Text(Set, { name = "Death Ball Hub",
     content = "Deflect uses simulated real input. Kill switch: End key / DESTROY button / getgenv().DeathBallHub_Unload()." })
 
 --// ══════════════════════════  GLOBAL KEYS  ══════════════════════════
-local holding = false
+-- The parry loop reads ParryState.spamHolding to know when to spam-on-hold.
 Maid:conn(UserInputService.InputBegan:Connect(function(input, gp)
-    if input.KeyCode == Config.ManualParryKey then holding = true end
+    if input.KeyCode == Config.ManualParryKey then ParryState.spamHolding = true end
     if gp then return end
     if input.KeyCode == Enum.KeyCode.End then
         pcall(Unload); return
@@ -963,23 +1057,14 @@ Maid:conn(UserInputService.InputBegan:Connect(function(input, gp)
             end
         end)
     end
+    -- single-press manual parry (when not in spam-on-hold mode)
     if input.KeyCode == Config.ManualParryKey and not Config.SpamOnHold then
         doDeflect()
     end
 end))
 Maid:conn(UserInputService.InputEnded:Connect(function(input)
-    if input.KeyCode == Config.ManualParryKey then holding = false end
+    if input.KeyCode == Config.ManualParryKey then ParryState.spamHolding = false end
 end))
--- Spam-on-hold: only spam while the manual key is held.
-do
-    local L = Maid:loop()
-    Maid:conn(RunService.Heartbeat:Connect(function()
-        if not L.alive then return end
-        if Config.SpamOnHold and not holding then
-            ParryState.lastParry = now()   -- make the parry loop skip this frame
-        end
-    end))
-end
 
 --// ════════════════════════════  START  ══════════════════════════════
 makeKillButton()
