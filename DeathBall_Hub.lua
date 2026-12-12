@@ -218,10 +218,6 @@ local Config = {
     NotifyOnParry      = false,
     VelocityAngle      = 16,          -- deg; "directness" cone — lower = more patient, only dead-on shots
 
-    -- Infinite Block / No Cooldown (removes OUR throttle + zeroes the client-side
-    -- deflect-cooldown gate; the server still caps how often it accepts a deflect)
-    InfBlock           = false,
-
     -- Stealth / anti-cheat (Death Ball detects "Cheating:Auto Parry" server-side
     -- by timing statistics, so we make the behaviour look human instead)
     HumanMode          = true,        -- randomize reaction timing (defeats "too consistent")
@@ -246,14 +242,15 @@ local Config = {
     ESP_TeamColor      = false,
     ESP_MaxDistance    = 1200,
 
-    -- Movement
-    WalkSpeed          = 16,
-    WalkSpeedOn        = false,
-    JumpPower          = 50,
-    JumpPowerOn        = false,
+    -- Movement (NOTE: raw WalkSpeed/JumpPower overrides were removed — the game's
+    -- MovementHandler owns speed, so a client override is detected as Exploiting
+    -- and reverted anyway. Evade Dash below is a legit-speed replacement.)
     InfiniteJump       = false,
     Spinbot            = false,
     SpinbotSpeed       = 40,          -- rad/s
+    EvadeDash          = false,       -- enable the manual dash keybind
+    EvadeDashKey       = Enum.KeyCode.Q,
+    EvadeDashStuds     = 14,          -- how far the dash step goes (at legit walk speed)
 
     -- Visuals / Camera
     FOV                = 70,
@@ -270,11 +267,13 @@ local Config = {
     BallSkin           = false,       -- recolor the ball locally
     BallSkinColor      = "Red",
 
-    -- Max Parry Spam (fire at exactly the server's live deflect cooldown — the
-    -- true hard limit the server will accept; reads workspace BallDeflectCooldown)
-    MaxSpam            = false,
-    MaxSpamOnlyThreat  = true,         -- only spam while a ball is a live threat (cleaner, stealthier)
-    MaxSpamMarginMs    = 4,            -- tiny slack added to the live cooldown so we never undershoot
+    -- Rapid Parry (fire at the server's live deflect cooldown — the true ceiling).
+    -- Always threat-gated (never machine-guns an empty round) and jittered so the
+    -- timing isn't perfectly periodic — that constant-period pattern is exactly
+    -- what the "Cheating:Auto Parry" detector keys on.
+    MaxSpam            = false,        -- (kept key name) = Rapid Parry toggle
+    MaxSpamMarginMs    = 6,            -- small base slack over the live cooldown so we never undershoot
+    MaxSpamJitterMs    = 25,           -- random extra added each shot to break the periodicity
 
     -- Auto Farm (AFK autoplay: parry through the round, then walk to the pad to re-enter)
     AutoFarm           = false,
@@ -630,20 +629,17 @@ local function startParryLoop()
         local minGap = 1 / math.max(1, Config.MaxParryHz)
         local t = now()
 
-        -- Max Parry Spam: fire at EXACTLY the server's live deflect cooldown — the
-        -- real ceiling. Faster than this is rejected, so this is the mathematical
-        -- best a legit input path can do. Keep Human Mode-style jitter off here on
-        -- purpose: this mode is about raw throughput, not stealth (pair with a
-        -- fresh account / private server if you care about the pattern).
+        -- Rapid Parry: fire at the server's live deflect cooldown — the real
+        -- ceiling (faster is rejected). ALWAYS threat-gated: it only fires while a
+        -- ball is genuinely closing on you, never on an empty round. Each shot's
+        -- gap gets random jitter so the cadence isn't a perfectly flat period,
+        -- which is the shape the "Cheating:Auto Parry" detector looks for.
         if Config.MaxSpam then
-            local gap = serverDeflectCooldown() + (Config.MaxSpamMarginMs / 1000)
+            local jitter = (math.random() * (Config.MaxSpamJitterMs or 0)) / 1000
+            local gap = serverDeflectCooldown() + (Config.MaxSpamMarginMs / 1000) + jitter
             if t - S.lastParry >= gap then
-                if Config.MaxSpamOnlyThreat then
-                    local ball = getBall()
-                    if ball and threatInfo(ball) ~= nil then fireDeflect() end
-                else
-                    fireDeflect()
-                end
+                local ball = getBall()
+                if ball and threatInfo(ball) ~= nil then fireDeflect() end
             end
             return
         end
@@ -655,23 +651,6 @@ local function startParryLoop()
         end
         if not Config.AutoParry then
             S.committed, S.firedApproach, S.approachBall = false, false, nil
-            return
-        end
-
-        -- Infinite Block: as long as a ball is a live threat, deflect as fast as
-        -- the client lets us (bypass our throttle + the humanized wait). The
-        -- server still enforces its own deflect cooldown, so this is "block as
-        -- often as the game will accept", not literally every frame of free hits.
-        if Config.InfBlock then
-            local ball = getBall()
-            if ball then
-                local onlyT = Config.OnlyWhenTargeted
-                local threat = threatInfo(ball) ~= nil
-                local fireIt = threat or (not onlyT)   -- spam when any threat, or always if not target-gated
-                if fireIt and (t - S.lastParry) >= 0.03 then  -- ~33Hz sanity cap
-                    fireDeflect()
-                end
-            end
             return
         end
 
@@ -725,22 +704,12 @@ local function startParryLoop()
     end))
 end
 
--- Infinite Block helper: zero the CLIENT-side deflect-cooldown gate so the
--- client stops self-blocking our rapid deflects. RoundSettings reads these as
--- attributes off `workspace`. The server keeps its own authoritative value, so
--- this only removes the local prediction gate (honest: not a free server bypass).
-local function startNoCooldownLoop()
-    local L = Maid:loop()
-    Maid:conn(RunService.Heartbeat:Connect(function()
-        if not L.alive or not Config.InfBlock then return end
-        if now() - (ParryState.lastCd or 0) < 0.5 then return end
-        ParryState.lastCd = now()
-        pcall(function()
-            Workspace:SetAttribute("BallDeflectCooldown", 0)
-            Workspace:SetAttribute("BallDeflectBlockTime", 1)   -- wide local block window
-        end)
-    end))
-end
+-- (Removed) The old Infinite Block loop wrote BallDeflectCooldown /
+-- BallDeflectBlockTime onto workspace. Those are server-owned round settings, so
+-- overwriting them client-side is flagged as "Glitch Abuse" AND does nothing (the
+-- server re-validates every deflect). Rapid Parry replaces it: it just removes our
+-- own throttle and fires at the server's real cadence on genuine threats — no
+-- attribute tampering, nothing for the integrity check to see.
 
 --// ═══════════════════════════════  ESP  ═════════════════════════════
 -- Drawing-based overlay (boxes/names/health/distance/tracers) + Highlight chams.
@@ -997,21 +966,39 @@ local function getHum()
     return c and c:FindFirstChildOfClass("Humanoid"), c and c:FindFirstChild("HumanoidRootPart")
 end
 
-local function applyWalkJump()
-    local hum = getHum()
-    if not hum then return end
-    if Config.WalkSpeedOn then pcall(function() hum.WalkSpeed  = Config.WalkSpeed end) end
-    if Config.JumpPowerOn then
-        pcall(function() hum.UseJumpPower = true; hum.JumpPower = Config.JumpPower end)
+-- Evade Dash: a tactical sidestep that moves at the game's OWN walk speed (never
+-- faster), so the server sees ordinary movement — no speed-hack signature. It just
+-- issues a MoveTo in the direction you're holding (or, if you're still, away from
+-- the ball), covering EvadeDashStuds. This is the low-detection replacement for
+-- the old WalkSpeed/JumpPower overrides, which the game's MovementHandler both
+-- detected and reverted.
+local function evadeDash()
+    if not Config.EvadeDash then return end
+    local hum, hrp = getHum()
+    if not hum or not hrp then return end
+    -- direction: current movement input, else camera-forward, else away from ball
+    local dir = hum.MoveDirection
+    if dir.Magnitude < 0.1 then
+        local cam = Workspace.CurrentCamera
+        if cam then dir = cam.CFrame.LookVector end
     end
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.1 then
+        local ball = ParryState.ball
+        if ball then
+            local away = hrp.Position - ball.Position
+            dir = Vector3.new(away.X, 0, away.Z)
+        end
+    end
+    if dir.Magnitude < 0.1 then return end
+    pcall(function() hum:MoveTo(hrp.Position + dir.Unit * (Config.EvadeDashStuds or 14)) end)
 end
 
 local function startMovementLoops()
-    -- re-apply speed/jump each frame (cheap, beats re-apply-on-change races)
     local L = Maid:loop()
     Maid:conn(RunService.Heartbeat:Connect(function(dt)
         if not L.alive then return end
-        if Config.WalkSpeedOn or Config.JumpPowerOn then safe(applyWalkJump) end
+        -- Spinbot: pure rotation (no position change), used to juke aim. Low-risk.
         if Config.Spinbot then
             local _, hrp = getHum()
             if hrp then
@@ -1021,15 +1008,11 @@ local function startMovementLoops()
             end
         end
     end))
-    -- infinite jump
+    -- infinite jump (client-initiated jump input — ordinary, not a speed override)
     Maid:conn(UserInputService.JumpRequest:Connect(function()
         if not L.alive or not Config.InfiniteJump then return end
         local hum = getHum()
         if hum then safe(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end) end
-    end))
-    -- re-apply on respawn
-    Maid:conn(LocalPlayer.CharacterAdded:Connect(function()
-        task.wait(0.6); safe(applyWalkJump)
     end))
 end
 
@@ -1588,8 +1571,6 @@ local function Unload()
     restoreParticles()
     local ball = ParryState.ball
     if ball and ballOrigColor then pcall(function() ball.Color = ballOrigColor end) end
-    local hum = getHum()
-    if hum then pcall(function() hum.WalkSpeed = 16; hum.JumpPower = 50 end) end
     if ballHL then safe(function() ballHL:Destroy() end) end
     if WindowRef then
         safe(function() WindowRef:Unload() end)
@@ -1644,7 +1625,7 @@ local function runHeadless(reason)
     if getgenv then getgenv().DeathBallHub_Config = Config end
     makeKillButton()
     startParryLoop(); startESPLoop(); startMovementLoops(); startVisualLoops(); startAntiAFK()
-    startNoCooldownLoop(); startCosmeticsLoop(); startFarmLoop(); startServerHopLoop(); startDodgeLoop(); startMultiJoinLoop()
+    startCosmeticsLoop(); startFarmLoop(); startServerHopLoop(); startDodgeLoop(); startMultiJoinLoop()
     if getgenv then
         local g = getgenv(); g.DeathBallHub_Loaded = true; g.DeathBallHub_Unload = Unload
     end
@@ -1744,26 +1725,17 @@ Slider(Combat, { name = "Directness Cone",
     range = { 4, 60 }, increment = 1, value = 16, suffix = "°",
     callback = function(v) Config.VelocityAngle = v end })
 
-Section(Combat, "Infinite Block / No Cooldown")
-Text(Combat, { name = "Heads up",
-    title = "Heads up",
-    body  = "Removes OUR rate limit and zeroes the client-side deflect-cooldown attributes so you can block back-to-back. The SERVER still decides whether each deflect counts, so spamming won't make you invincible — it just means we never sit out a cooldown. Leave Human Mode ON with this; a perfectly-timed block every single time is the #1 auto-parry tell.",
-    content = "Removes our rate limit + zeroes the client-side deflect cooldown. Server still validates each deflect. Keep Human Mode on." })
-Toggle(Combat, { name = "Infinite Block (No Cooldown)",
-    description = "Block as fast as the game allows (removes our throttle + client cooldown gate)",
-    value = false, callback = function(v) Config.InfBlock = v end })
-
-Section(Combat, "Max Parry Spam")
-Text(Combat, { name = "The real max",
-    title = "The real max",
-    body  = "The ceiling is the SERVER's deflect cooldown (workspace BallDeflectCooldown), read live each round. Max Spam fires at exactly that cadence — faster is physically rejected, so this is the mathematical best a legit input path can reach. It's raw throughput, not stealth: a perfect machine-gun block is the biggest auto-parry tell, so use it on a private server / throwaway if detection matters.",
-    content = "Fires at exactly the server's live deflect cooldown — the true max. Raw speed, not stealth." })
-Toggle(Combat, { name = "Max Parry Spam",
-    description = "Deflect at exactly the server's live cooldown (the hard ceiling)",
+Section(Combat, "Rapid Parry")
+Text(Combat, { name = "Rapid Parry",
+    title = "Rapid Parry",
+    body  = "Blocks at the server's live deflect cooldown — the true ceiling (faster is rejected). It ALWAYS waits for a genuine incoming ball and jitters each shot's timing, so it never machine-guns an empty round and never shows the flat, perfectly-periodic pattern the 'Auto Parry' detector keys on. This replaces the old Infinite Block, which wrote server-owned cooldown attributes (flagged as Glitch Abuse) and didn't actually work.",
+    content = "Blocks at the server's real cadence, only on genuine threats, with jitter. Replaces the removed Infinite Block / attribute writes." })
+Toggle(Combat, { name = "Rapid Parry",
+    description = "Block at the server's real cadence on genuine threats (no attribute tampering)",
     value = false, callback = function(v) Config.MaxSpam = v end })
-Toggle(Combat, { name = "Spam Only When Threatened",
-    description = "Only machine-gun while a ball is actually closing on you (cleaner)",
-    value = true, callback = function(v) Config.MaxSpamOnlyThreat = v end })
+Slider(Combat, { name = "Rapid Jitter", description = "Random timing spread so it isn't perfectly periodic",
+    range = { 0, 80 }, increment = 5, value = 25, suffix = "ms",
+    callback = function(v) Config.MaxSpamJitterMs = v end })
 
 Section(Combat, "Auto Curve")
 Text(Combat, { name = "Auto Curve",
@@ -1857,22 +1829,24 @@ Slider(EspTab, { name = "Max Distance", range = { 100, 3000 }, increment = 50, v
 
 -- ── MOVEMENT TAB ────────────────────────────────────────────────────
 local Move = Tab("Movement", 11419719842)
-Section(Move, "Speed / Jump")
-Toggle(Move, { name = "WalkSpeed", value = false, callback = function(v)
-    Config.WalkSpeedOn = v
-    if not v then local h = getHum() if h then pcall(function() h.WalkSpeed = 16 end) end end
-end })
-Slider(Move, { name = "WalkSpeed Value", range = { 16, 120 }, increment = 1, value = 16,
-    callback = function(v) Config.WalkSpeed = v end })
-Toggle(Move, { name = "JumpPower", value = false, callback = function(v)
-    Config.JumpPowerOn = v
-    if not v then local h = getHum() if h then pcall(function() h.JumpPower = 50 end) end end
-end })
-Slider(Move, { name = "JumpPower Value", range = { 50, 300 }, increment = 1, value = 50,
-    callback = function(v) Config.JumpPower = v end })
+Section(Move, "Evade Dash")
+Text(Move, { name = "Why no WalkSpeed",
+    title = "Why no WalkSpeed / JumpPower",
+    body  = "Raw WalkSpeed/JumpPower were REMOVED: the game's MovementHandler owns your speed, so overriding Humanoid.WalkSpeed is detected as Exploiting and reverted next frame anyway. Evade Dash is the safe replacement — it moves you a short distance at the game's OWN walk speed (never faster), so the server just sees normal movement. Tap the key to dash in the direction you're holding (or away from the ball if you're still).",
+    content = "WalkSpeed/JumpPower removed (MovementHandler detects + reverts them). Evade Dash moves at legit speed, so no speed-hack signature." })
+Toggle(Move, { name = "Evade Dash", description = "Enable the dash keybind (legit-speed sidestep)",
+    value = false, callback = function(v) Config.EvadeDash = v end })
+Dropdown(Move, { name = "Dash Key", options = KEY_CHOICES, value = "Q",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        local kc = v and Enum.KeyCode[v]
+        if kc then Config.EvadeDashKey = kc end
+    end })
+Slider(Move, { name = "Dash Distance", range = { 6, 30 }, increment = 1, value = 14, suffix = " studs",
+    callback = function(v) Config.EvadeDashStuds = v end })
 Toggle(Move, { name = "Infinite Jump", value = false, callback = function(v) Config.InfiniteJump = v end })
-Section(Move, "Dodge")
-Toggle(Move, { name = "Spinbot", description = "Spin your character to dodge/juke",
+Section(Move, "Juke")
+Toggle(Move, { name = "Spinbot", description = "Spin your character in place to throw off aim (rotation only)",
     value = false, callback = function(v) Config.Spinbot = v end })
 Slider(Move, { name = "Spin Speed", range = { 5, 120 }, increment = 1, value = 40,
     callback = function(v) Config.SpinbotSpeed = v end })
@@ -2060,6 +2034,10 @@ Maid:conn(UserInputService.InputBegan:Connect(function(input, gp)
     if input.KeyCode == Config.ManualParryKey and not Config.SpamOnHold then
         doDeflect()
     end
+    -- Evade Dash
+    if Config.EvadeDash and input.KeyCode == Config.EvadeDashKey then
+        evadeDash()
+    end
 end))
 Maid:conn(UserInputService.InputEnded:Connect(function(input)
     if input.KeyCode == Config.ManualParryKey then ParryState.spamHolding = false end
@@ -2072,7 +2050,6 @@ startESPLoop()
 startMovementLoops()
 startVisualLoops()
 startAntiAFK()
-startNoCooldownLoop()
 startCosmeticsLoop()
 startFarmLoop()
 startServerHopLoop()
