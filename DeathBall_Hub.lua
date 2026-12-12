@@ -1035,6 +1035,37 @@ end
 
 --// ════════════════════════════  VISUALS  ════════════════════════════
 local savedFOV = Camera.FieldOfView
+-- Snapshot the Lighting we touch, so FullBright is fully reversible (restored on
+-- toggle-off and on Unload — no lingering world changes after the hub closes).
+local savedLighting = {
+    Brightness    = safe(function() return Lighting.Brightness end),
+    ClockTime     = safe(function() return Lighting.ClockTime end),
+    FogEnd        = safe(function() return Lighting.FogEnd end),
+    GlobalShadows = safe(function() return Lighting.GlobalShadows end),
+    Ambient       = safe(function() return Lighting.Ambient end),
+}
+-- Emitters we disabled for the FPS sweep (weak keys so destroyed ones GC freely).
+local ParticleStore = setmetatable({}, { __mode = "k" })
+local function restoreParticles()
+    for emitter in pairs(ParticleStore) do
+        if typeof(emitter) == "Instance" and emitter.Parent then
+            pcall(function() emitter.Enabled = true end)
+        end
+    end
+    ParticleStore = setmetatable({}, { __mode = "k" })
+end
+local fullBrightApplied = false
+local function restoreLighting()
+    if not fullBrightApplied then return end
+    fullBrightApplied = false
+    pcall(function()
+        if savedLighting.Brightness    ~= nil then Lighting.Brightness    = savedLighting.Brightness end
+        if savedLighting.ClockTime     ~= nil then Lighting.ClockTime     = savedLighting.ClockTime end
+        if savedLighting.FogEnd        ~= nil then Lighting.FogEnd        = savedLighting.FogEnd end
+        if savedLighting.GlobalShadows ~= nil then Lighting.GlobalShadows = savedLighting.GlobalShadows end
+        if savedLighting.Ambient       ~= nil then Lighting.Ambient       = savedLighting.Ambient end
+    end)
+end
 local function startVisualLoops()
     local L = Maid:loop()
     Maid:conn(RunService.RenderStepped:Connect(function()
@@ -1045,6 +1076,7 @@ local function startVisualLoops()
     Maid:conn(RunService.Heartbeat:Connect(function()
         if not L.alive then return end
         if Config.FullBright then
+            fullBrightApplied = true
             pcall(function()
                 Lighting.Brightness   = 2
                 Lighting.ClockTime    = 14
@@ -1052,19 +1084,28 @@ local function startVisualLoops()
                 Lighting.GlobalShadows= false
                 Lighting.Ambient      = Color3.fromRGB(180,180,180)
             end)
+        elseif fullBrightApplied then
+            restoreLighting()
         end
     end))
     -- Remove others' particle spam for FPS (never touches our own character).
     -- Throttled to ~3x/sec so we don't walk every workspace descendant per frame.
+    -- We remember every emitter we disabled so Unload / toggle-off re-enables them
+    -- (no permanent change to the game world).
     local lastSweep = 0
     Maid:conn(RunService.Heartbeat:Connect(function()
-        if not L.alive or not Config.RemoveParticles then return end
+        if not L.alive then return end
+        if not Config.RemoveParticles then
+            if next(ParticleStore) then restoreParticles() end
+            return
+        end
         if now() - lastSweep < 0.33 then return end
         lastSweep = now()
         local myChar = LocalPlayer.Character
         for _, d in ipairs(Workspace:GetDescendants()) do
             if (d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke") or d:IsA("Fire")) then
                 if not (myChar and d:IsDescendantOf(myChar)) then
+                    if d.Enabled and ParticleStore[d] == nil then ParticleStore[d] = true end
                     pcall(function() d.Enabled = false end)
                 end
             end
@@ -1543,6 +1584,8 @@ local function Unload()
     ESP.players = {}
     -- restore the world we touched
     pcall(function() Camera.FieldOfView = savedFOV end)
+    restoreLighting()
+    restoreParticles()
     local ball = ParryState.ball
     if ball and ballOrigColor then pcall(function() ball.Color = ballOrigColor end) end
     local hum = getHum()
