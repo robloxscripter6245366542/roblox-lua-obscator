@@ -102,6 +102,10 @@ local Config = {
     NotifyOnParry      = false,
     VelocityAngle      = 16,          -- deg; "directness" cone — lower = more patient, only dead-on shots
 
+    -- Infinite Block / No Cooldown (removes OUR throttle + zeroes the client-side
+    -- deflect-cooldown gate; the server still caps how often it accepts a deflect)
+    InfBlock           = false,
+
     -- Stealth / anti-cheat (Death Ball detects "Cheating:Auto Parry" server-side
     -- by timing statistics, so we make the behaviour look human instead)
     HumanMode          = true,        -- randomize reaction timing (defeats "too consistent")
@@ -141,6 +145,14 @@ local Config = {
     FullBright         = false,
     RemoveParticles    = false,       -- others' hit particles, for FPS
     BallTrail          = false,
+
+    -- Cosmetics (local, client-only "skins" — safe, no remotes)
+    SwordTrail         = false,
+    SwordTrailColor    = "Cyan",
+    SelfChams          = false,
+    SelfChamsColor     = "Cyan",
+    BallSkin           = false,       -- recolor the ball locally
+    BallSkinColor      = "Red",
 
     -- Misc
     AntiAFK            = true,
@@ -371,6 +383,23 @@ local function startParryLoop()
             return
         end
 
+        -- Infinite Block: as long as a ball is a live threat, deflect as fast as
+        -- the client lets us (bypass our throttle + the humanized wait). The
+        -- server still enforces its own deflect cooldown, so this is "block as
+        -- often as the game will accept", not literally every frame of free hits.
+        if Config.InfBlock then
+            local ball = getBall()
+            if ball then
+                local onlyT = Config.OnlyWhenTargeted
+                local threat = threatInfo(ball) ~= nil
+                local fireIt = threat or (not onlyT)   -- spam when any threat, or always if not target-gated
+                if fireIt and (t - S.lastParry) >= 0.03 then  -- ~33Hz sanity cap
+                    fireDeflect()
+                end
+            end
+            return
+        end
+
         local ball = getBall()
         -- New ball instance => this is a fresh approach.
         if ball ~= S.approachBall then
@@ -418,6 +447,23 @@ local function startParryLoop()
             S.firedApproach = true           -- one decision per approach
             if not S.willMiss then fireDeflect() end
         end
+    end))
+end
+
+-- Infinite Block helper: zero the CLIENT-side deflect-cooldown gate so the
+-- client stops self-blocking our rapid deflects. RoundSettings reads these as
+-- attributes off `workspace`. The server keeps its own authoritative value, so
+-- this only removes the local prediction gate (honest: not a free server bypass).
+local function startNoCooldownLoop()
+    local L = Maid:loop()
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.InfBlock then return end
+        if now() - (ParryState.lastCd or 0) < 0.5 then return end
+        ParryState.lastCd = now()
+        pcall(function()
+            Workspace:SetAttribute("BallDeflectCooldown", 0)
+            Workspace:SetAttribute("BallDeflectBlockTime", 1)   -- wide local block window
+        end)
     end))
 end
 
@@ -764,15 +810,122 @@ local function startAntiAFK()
     end))
 end
 
+--// ═══════════════════════  COSMETICS (LOCAL SKINS)  ═════════════════
+-- Real in-game skin EQUIPPING is server-authoritative (models are streamed by
+-- DeferredContent and ownership is validated), and firing an equip remote would
+-- trip Death Ball's "Cheating:Exploiting" flag — so instead these are safe,
+-- client-only visual "skins": a sword trail, a character cham, and a local ball
+-- recolour. Only you see them, but they never touch a remote.
+local COLORS = {
+    White  = Color3.fromRGB(255,255,255), Red    = Color3.fromRGB(255,40,40),
+    Cyan   = Color3.fromRGB(0,230,255),   Green  = Color3.fromRGB(40,255,120),
+    Purple = Color3.fromRGB(170,70,255),  Yellow = Color3.fromRGB(255,230,40),
+    Pink   = Color3.fromRGB(255,90,200),  Orange = Color3.fromRGB(255,150,40),
+    Blue   = Color3.fromRGB(60,120,255),  Black  = Color3.fromRGB(20,20,20),
+}
+local function colorOf(name) return COLORS[name] or COLORS.White end
+local COLOR_CHOICES = { "White","Red","Cyan","Green","Purple","Yellow","Pink","Orange","Blue","Black" }
+
+local selfHL                                   -- own-character Highlight
+local swordTrail, swordA0, swordA1             -- sword trail + its attachments
+local ballOrigColor                            -- to restore the ball's colour
+
+-- Find the most sword-like part on the local character (best-effort, safe).
+local function getSwordPart(char)
+    if not char then return nil end
+    for _, c in ipairs(char:GetChildren()) do
+        if c:IsA("Tool") then
+            local h = c:FindFirstChild("Handle") or c:FindFirstChildWhichIsA("BasePart", true)
+            if h then return h end
+        end
+    end
+    for _, c in ipairs(char:GetChildren()) do
+        if c:IsA("Model") then
+            local p = c.PrimaryPart or c:FindFirstChildWhichIsA("BasePart", true)
+            if p then return p end
+        end
+    end
+    return char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+end
+
+local function cleanSwordTrail()
+    for _, o in ipairs({ swordTrail, swordA0, swordA1 }) do
+        if o then safe(function() o:Destroy() end) end
+    end
+    swordTrail, swordA0, swordA1 = nil, nil, nil
+end
+
+local function cleanCosmetics()
+    cleanSwordTrail()
+    if selfHL then safe(function() selfHL:Destroy() end); selfHL = nil end
+end
+
+local function startCosmeticsLoop()
+    local L = Maid:loop()
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive then return end
+        local char = LocalPlayer.Character
+
+        -- Self chams (a coloured highlight on your own body)
+        if Config.SelfChams and char then
+            if selfHL and selfHL.Parent ~= char then safe(function() selfHL:Destroy() end); selfHL = nil end
+            if not selfHL then
+                selfHL = Instance.new("Highlight")
+                selfHL.FillTransparency = 0.4
+                selfHL.OutlineTransparency = 0
+                selfHL.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                safe(function() selfHL.Parent = char end)
+            end
+            pcall(function()
+                selfHL.Adornee = char
+                selfHL.Enabled = true
+                selfHL.FillColor = colorOf(Config.SelfChamsColor)
+                selfHL.OutlineColor = colorOf(Config.SelfChamsColor)
+            end)
+        elseif selfHL then
+            pcall(function() selfHL.Enabled = false end)
+        end
+
+        -- Sword trail
+        if Config.SwordTrail and char then
+            local part = getSwordPart(char)
+            if swordTrail and swordTrail.Parent ~= part then cleanSwordTrail() end
+            if part and not swordTrail then
+                local a0 = Instance.new("Attachment"); a0.Name = "DBH_T0"; a0.Position = Vector3.new(0, 0.6, 0); a0.Parent = part
+                local a1 = Instance.new("Attachment"); a1.Name = "DBH_T1"; a1.Position = Vector3.new(0,-0.6, 0); a1.Parent = part
+                local tr = Instance.new("Trail")
+                tr.Attachment0 = a0; tr.Attachment1 = a1
+                tr.Lifetime = 0.35; tr.FaceCamera = true; tr.Parent = part
+                swordTrail, swordA0, swordA1 = tr, a0, a1
+            end
+            if swordTrail then
+                pcall(function() swordTrail.Color = ColorSequence.new(colorOf(Config.SwordTrailColor)) end)
+            end
+        elseif swordTrail then
+            cleanSwordTrail()
+        end
+
+        -- Ball skin (recolour the live ball locally)
+        local ball = getBall()
+        if Config.BallSkin and ball then
+            if ballOrigColor == nil then ballOrigColor = ball.Color end
+            pcall(function() ball.Color = colorOf(Config.BallSkinColor) end)
+        end
+    end))
+end
+
 --// ══════════════════════════════  UNLOAD  ═══════════════════════════
 local WindowRef           -- forward decl so Unload can close it
 local function Unload()
     Maid:clean()
     cleanBallESP()
+    cleanCosmetics()
     for plr in pairs(ESP.players) do esp_remove(plr) end
     ESP.players = {}
     -- restore the world we touched
     pcall(function() Camera.FieldOfView = savedFOV end)
+    local ball = ParryState.ball
+    if ball and ballOrigColor then pcall(function() ball.Color = ballOrigColor end) end
     local hum = getHum()
     if hum then pcall(function() hum.WalkSpeed = 16; hum.JumpPower = 50 end) end
     if ballHL then safe(function() ballHL:Destroy() end) end
@@ -830,6 +983,7 @@ local function runHeadless(reason)
     if getgenv then getgenv().DeathBallHub_Config = Config end
     makeKillButton()
     startParryLoop(); startESPLoop(); startMovementLoops(); startVisualLoops(); startAntiAFK()
+    startNoCooldownLoop(); startCosmeticsLoop()
     if getgenv then
         local g = getgenv(); g.DeathBallHub_Loaded = true; g.DeathBallHub_Unload = Unload
     end
@@ -929,6 +1083,15 @@ Slider(Combat, { name = "Directness Cone",
     range = { 4, 60 }, increment = 1, value = 16, suffix = "°",
     callback = function(v) Config.VelocityAngle = v end })
 
+Section(Combat, "Infinite Block / No Cooldown")
+Text(Combat, { name = "Heads up",
+    title = "Heads up",
+    body  = "Removes OUR rate limit and zeroes the client-side deflect-cooldown attributes so you can block back-to-back. The SERVER still decides whether each deflect counts, so spamming won't make you invincible — it just means we never sit out a cooldown. Leave Human Mode ON with this; a perfectly-timed block every single time is the #1 auto-parry tell.",
+    content = "Removes our rate limit + zeroes the client-side deflect cooldown. Server still validates each deflect. Keep Human Mode on." })
+Toggle(Combat, { name = "Infinite Block (No Cooldown)",
+    description = "Block as fast as the game allows (removes our throttle + client cooldown gate)",
+    value = false, callback = function(v) Config.InfBlock = v end })
+
 Section(Combat, "Stealth (Anti-Cheat)")
 Text(Combat, { name = "How detection works",
     title = "How detection works",
@@ -1020,6 +1183,40 @@ Toggle(Vis, { name = "Full Bright", value = false, callback = function(v) Config
 Toggle(Vis, { name = "Remove Particles (FPS)", description = "Disable others' hit particles",
     value = false, callback = function(v) Config.RemoveParticles = v end })
 
+-- ── SKINS TAB ───────────────────────────────────────────────────────
+local Skins = Tab("Skins", 10723379683)
+Text(Skins, { name = "About skins",
+    title = "About skins",
+    body  = "In Death Ball, which sword/skin you actually equip (Excalibur, Avalon, Galatine, Void Wing, Solar Crusader…) is decided and streamed by the SERVER and tied to what you own, so a client can't just \"equip\" one it doesn't have without getting flagged. These are safe LOCAL skins: they recolor your sword, add a trail, chams your own body and repaint the ball on YOUR screen only. Nobody else sees them, and nothing is sent to the server.",
+    content = "Real equipping is server-side/ownership-gated. These are safe LOCAL cosmetics (your screen only): sword recolor/trail, self chams, ball repaint." })
+
+Section(Skins, "Sword")
+Toggle(Skins, { name = "Sword Trail", description = "Add a colored trail to your sword",
+    value = false, callback = function(v) Config.SwordTrail = v if not v then cleanSwordTrail() end end })
+Dropdown(Skins, { name = "Trail Color", options = COLOR_CHOICES, value = "Cyan",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.SwordTrailColor = v end
+    end })
+
+Section(Skins, "Self")
+Toggle(Skins, { name = "Self Chams", description = "Glow your own character a solid color",
+    value = false, callback = function(v) Config.SelfChams = v end })
+Dropdown(Skins, { name = "Chams Color", options = COLOR_CHOICES, value = "Cyan",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.SelfChamsColor = v end
+    end })
+
+Section(Skins, "Ball")
+Toggle(Skins, { name = "Ball Skin (recolor)", description = "Repaint the death ball on your screen",
+    value = false, callback = function(v) Config.BallSkin = v end })
+Dropdown(Skins, { name = "Ball Color", options = COLOR_CHOICES, value = "Red",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.BallSkinColor = v end
+    end })
+
 -- ── SETTINGS TAB ────────────────────────────────────────────────────
 local Set = Tab("Settings", 10734950309)
 Section(Set, "Misc")
@@ -1073,6 +1270,8 @@ startESPLoop()
 startMovementLoops()
 startVisualLoops()
 startAntiAFK()
+startNoCooldownLoop()
+startCosmeticsLoop()
 
 if getgenv then
     local g = getgenv()
