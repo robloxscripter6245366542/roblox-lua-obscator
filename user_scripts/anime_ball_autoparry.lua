@@ -100,36 +100,10 @@ end
 -- open button, and runtime background-transparency.
 local WindUI
 do
-    -- Gen2 custom theme keyed to the original "Crimson Glass" palette so the hub
-    -- keeps its crimson identity. Gen2 custom themes are colours-only and set
-    -- just the keys they need; everything else falls back to Gen2's default,
-    -- and any ColorSequence key accepts a single Color3 (widened for us). See
-    -- docs.sirius.menu/rayfield-gen2/themes.
-    local function hx(h) return Color3.fromHex(h) end
-    local RAYFIELD_THEME = {
-        WindowColor = hx("#2A0710"),
-        ShadowColor = hx("#DC143C"),     -- crimson glow behind the window
-        SurfaceStroke = hx("#8B1A2B"),
-        TitlingColor = hx("#FFF0F3"),
-        ContentColor = hx("#FFD9DF"),
-        ActionColor = hx("#FF8FA3"),
-        TabColor = hx("#FFD9DF"),
-        TabBackground = hx("#5A0F1E"),
-        TabStroke = hx("#FF6B81"),
-        ElementGradient = hx("#4A0C18"),
-        ElementStroke = hx("#8B1A2B"),
-        StatBackground = hx("#3A0A14"),
-        AccentColor = hx("#DC143C"),     -- active toggle / slider glow
-        SliderBackground = hx("#4A0C18"),
-        SliderProgress = hx("#FF2E4D"),
-        SliderStroke = hx("#FF6B81"),
-        SliderHandle = hx("#FFFFFF"),
-        ToggleTrack = hx("#3A0A14"),
-        ToggleKnobOff = hx("#C8C8C8"),
-        FieldBackground = hx("#2A0710"),
-        FieldGlow = hx("#5A0F1E"),
-        PlaceholderColor = hx("#E8A0AE"),
-    }
+    -- Use Gen2's stock theme (no custom crimson palette). "default" is the
+    -- standard Gen2 look; swap for "cobalt", "ember", "amethyst", "frost" or
+    -- "rose" to restyle without touching anything else.
+    local RAYFIELD_THEME = "default"
 
     -- Wrap a Gen2 tab so this script's WindUI-style element calls work on it.
     -- Gen2 element props are lowercase; value elements save themselves unless
