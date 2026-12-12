@@ -1,0 +1,968 @@
+--[[
+================================================================================
+  DEATH BALL HUB  —  built from the full game dump (PlaceId 75566430380254)
+================================================================================
+  A clean, from-scratch client hub for the "Death Ball" / ball-deflect game.
+
+  Everything here drives the game's OWN legit input/attribute paths:
+    • Deflect (auto-parry) is performed by simulating the real Deflect input
+      (MouseButton1 / R1) exactly as a human would, so it goes through the
+      game's normal UserInputService -> Actions pipeline. No protected /
+      honeypot remotes are ever fired.
+    • Targeting is read from the ball part's server-replicated attributes
+      (TargetUserId / Target) with a velocity-heading fallback, so it keeps
+      working even if an attribute is renamed.
+
+  Design notes (from the dump):
+    • Ball        : a BasePart in Workspace, usually named "Ball"/"TheDeathBall",
+                    carrying attributes TargetUserId / Target / Speed. Tracked by
+                    the game via the CURRENT_ACTIVE_BALL Actions value.
+    • Deflect     : ReplicatedFirst.Core.Inputs.Deflect -> binds MouseButton1 and
+                    gamepad ButtonR1, read via UserInputService.
+    • RoundSettings attributes: BallDeflectCooldown, BallDeflectBlockTime,
+                    BallMaxSpeed, BallStartSpeed, Hit1/2/3Speed.
+
+  Safe to re-run: re-executing unloads the previous instance first.
+  Kill switch   : floating DESTROY button, the End key, or
+                  getgenv().DeathBallHub_Unload().
+================================================================================
+]]
+
+--// ─────────────────────────────  GUARD  ─────────────────────────────
+if getgenv then
+    local genv = getgenv()
+    if genv.DeathBallHub_Loaded and type(genv.DeathBallHub_Unload) == "function" then
+        pcall(genv.DeathBallHub_Unload)
+    end
+end
+
+--// ───────────────────────────  SERVICES  ────────────────────────────
+local Players            = game:GetService("Players")
+local RunService         = game:GetService("RunService")
+local UserInputService   = game:GetService("UserInputService")
+local Workspace          = game:GetService("Workspace")
+local Lighting           = game:GetService("Lighting")
+local StarterGui         = game:GetService("StarterGui")
+local GuiService         = game:GetService("GuiService")
+local Stats              = game:FindService("Stats")
+
+local LocalPlayer        = Players.LocalPlayer
+local Camera             = Workspace.CurrentCamera
+
+--// ────────────────────────  SMALL UTILITIES  ────────────────────────
+local function safe(fn, ...)            -- pcall wrapper that returns nil on error
+    local ok, a, b, c = pcall(fn, ...)
+    if ok then return a, b, c end
+    return nil
+end
+
+local function now() return os.clock() end
+
+-- Ping in seconds (used for prediction). Falls back to 0.05s if Stats is blocked.
+local function getPing()
+    if not Stats then return 0.05 end
+    local v = safe(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() / 1000
+    end)
+    if type(v) == "number" and v == v and v > 0 and v < 2 then return v end
+    return 0.05
+end
+
+--// ──────────────────────  CONNECTION / OBJECT MAID  ─────────────────
+-- Central registry so Unload() can tear everything down with zero leaks.
+local Maid = {
+    conns   = {},   -- RBXScriptConnections
+    objs    = {},   -- Instances to :Destroy()
+    loops   = {},   -- cancellable task flags {alive=true}
+    threads = {},   -- task threads to cancel
+}
+function Maid:conn(c)   if c then table.insert(self.conns, c) end return c end
+function Maid:obj(o)    if o then table.insert(self.objs, o)  end return o end
+function Maid:loop()    local t = { alive = true } table.insert(self.loops, t) return t end
+function Maid:thread(t) if t then table.insert(self.threads, t) end return t end
+function Maid:clean()
+    for _, l in ipairs(self.loops)   do l.alive = false end
+    for _, c in ipairs(self.conns)   do safe(function() c:Disconnect() end) end
+    for _, th in ipairs(self.threads)do safe(function() task.cancel(th) end) end
+    for _, o in ipairs(self.objs)    do safe(function() o:Destroy() end) end
+    self.conns, self.objs, self.loops, self.threads = {}, {}, {}, {}
+end
+
+--// ───────────────────────────  CONFIG  ──────────────────────────────
+-- All runtime-tweakable state lives here so the UI just flips values.
+local Config = {
+    -- Auto Parry
+    AutoParry          = false,
+    ParryMode          = "Smart",     -- "Smart" | "Attribute" | "Velocity" | "Distance"
+    OnlyWhenTargeted   = true,        -- only parry when the ball targets ME
+    PingPrediction     = true,        -- add live ping to the deflect window
+    ExtraBufferMs      = 30,          -- extra lead time (ms) on top of ping
+    HitDistance        = 18,          -- studs, used by Distance mode / as a safety net
+    MaxParryHz         = 18,          -- max deflect attempts per second (cooldown)
+    Humanizer          = false,       -- tiny random jitter so timing isn't robotic
+    HumanizerMaxMs     = 12,
+    NotifyOnParry      = false,
+    VelocityAngle      = 32,          -- deg; velocity-mode "aimed at me" cone half-angle
+
+    -- Manual
+    ManualParryKey     = Enum.KeyCode.E,
+    SpamOnHold         = false,
+
+    -- ESP
+    BallESP            = false,
+    BallChams          = false,
+    PlayerESP          = false,
+    ESP_Boxes          = true,
+    ESP_Names          = true,
+    ESP_Health         = true,
+    ESP_Distance       = true,
+    ESP_Tracers        = false,
+    ESP_Highlight      = false,
+    ESP_TargetGlow     = false,       -- glow whoever the ball currently targets
+    ESP_TeamColor      = false,
+    ESP_MaxDistance    = 1200,
+
+    -- Movement
+    WalkSpeed          = 16,
+    WalkSpeedOn        = false,
+    JumpPower          = 50,
+    JumpPowerOn        = false,
+    InfiniteJump       = false,
+    Spinbot            = false,
+    SpinbotSpeed       = 40,          -- rad/s
+
+    -- Visuals / Camera
+    FOV                = 70,
+    FOVOn              = false,
+    FullBright         = false,
+    RemoveParticles    = false,       -- others' hit particles, for FPS
+    BallTrail          = false,
+
+    -- Misc
+    AntiAFK            = true,
+    ToggleUIKey        = Enum.KeyCode.RightShift,
+}
+
+--// ────────────────  PING-AWARE PARRY STATE/HELPERS  ─────────────────
+local ParryState = {
+    lastParry = 0,
+    ball      = nil,     -- cached BasePart
+    ballOk    = 0,       -- last time cached ball was validated
+}
+
+-- Is this instance plausibly the game ball?
+local function looksLikeBall(inst)
+    if not inst or not inst:IsA("BasePart") then return false end
+    local n = inst.Name
+    if n == "Ball" or n == "TheDeathBall" or n == "GameBall" then return true end
+    -- attribute-based detection is the most robust (survives renames)
+    if inst:GetAttribute("TargetUserId") ~= nil
+       or inst:GetAttribute("Target") ~= nil
+       or inst:GetAttribute("Speed") ~= nil then
+        return true
+    end
+    return false
+end
+
+-- Score a candidate ball so, if several exist, we pick the live/targeted one.
+local function ballScore(inst)
+    local s = 0
+    if inst:GetAttribute("TargetUserId") ~= nil then s = s + 4 end
+    if inst:GetAttribute("Target") ~= nil then s = s + 2 end
+    if inst:GetAttribute("Speed") ~= nil then s = s + 1 end
+    local v = safe(function() return inst.AssemblyLinearVelocity.Magnitude end) or 0
+    if v > 5 then s = s + 1 end
+    if inst.Name == "Ball" or inst.Name == "TheDeathBall" then s = s + 2 end
+    return s
+end
+
+-- Find (and cache) the active ball. Re-scans only when needed — cheap in loop.
+local function getBall()
+    local cached = ParryState.ball
+    if cached and cached.Parent and looksLikeBall(cached) then
+        return cached
+    end
+    -- No valid cache: throttle the full workspace scan to ~4x/sec so we don't
+    -- walk every descendant each frame during intermission (big maps = costly).
+    if now() - ParryState.ballOk < 0.25 then
+        return nil
+    end
+    ParryState.ballOk = now()
+    local best, bestScore = nil, -1
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if looksLikeBall(d) then
+            local sc = ballScore(d)
+            if sc > bestScore then best, bestScore = d, sc end
+        end
+    end
+    ParryState.ball = best
+    return best
+end
+
+-- Returns the player the ball is currently targeting (or nil).
+local function getBallTarget(ball)
+    if not ball then return nil end
+    -- 1) TargetUserId attribute — the cleanest signal.
+    local uid = ball:GetAttribute("TargetUserId")
+    if type(uid) == "number" then
+        local p = Players:GetPlayerByUserId(uid)
+        if p then return p end
+    end
+    -- 2) Target attribute (name or instance).
+    local t = ball:GetAttribute("Target")
+    if type(t) == "string" then
+        local p = Players:FindFirstChild(t)
+        if p and p:IsA("Player") then return p end
+    elseif typeof(t) == "Instance" then
+        local p = Players:GetPlayerFromCharacter(t) or (t:IsA("Player") and t)
+        if p then return p end
+    end
+    -- 3) A "Target" ObjectValue child, if the game exposes one.
+    local ov = ball:FindFirstChild("Target")
+    if ov and ov:IsA("ObjectValue") and ov.Value then
+        local p = Players:GetPlayerFromCharacter(ov.Value) or Players:GetPlayerFromCharacter(ov.Value.Parent)
+        if p then return p end
+    end
+    return nil
+end
+
+-- Perform the deflect by simulating the real Deflect input (M1).
+-- Tries executor mouse helpers first, then VirtualInputManager.
+local VIM = safe(function() return game:GetService("VirtualInputManager") end)
+local function doDeflect()
+    -- 1) executor one-shot click (widest support, no coords, triggers UIS)
+    if type(mouse1click) == "function" then
+        if pcall(mouse1click) then return true end
+    end
+    -- 2) press/release pair
+    if type(mouse1press) == "function" and type(mouse1release) == "function" then
+        local ok = pcall(function() mouse1press(); mouse1release() end)
+        if ok then return true end
+    end
+    -- 3) VirtualInputManager at screen centre (ignores GUI-over-mouse issues)
+    if VIM then
+        local vp = (Camera and Camera.ViewportSize) or Vector2.new(800, 600)
+        local cx, cy = vp.X / 2, vp.Y / 2
+        local ok = pcall(function()
+            VIM:SendMouseButtonEvent(cx, cy, 0, true,  game, 1)
+            VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+        end)
+        if ok then return true end
+    end
+    return false
+end
+
+-- Core decision: should we deflect this frame?
+local function shouldParry(ball)
+    local char = LocalPlayer.Character
+    local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hum) or hum.Health <= 0 then return false end
+    if not ball then return false end
+
+    local targeted = (getBallTarget(ball) == LocalPlayer)
+    if Config.OnlyWhenTargeted and not targeted then return false end
+
+    local mode = Config.ParryMode
+    local ballPos = ball.Position
+    local myPos   = hrp.Position
+    local dist    = (ballPos - myPos).Magnitude
+
+    -- measured speed is more reliable than any attribute
+    local vel   = safe(function() return ball.AssemblyLinearVelocity end) or Vector3.zero
+    local speed = vel.Magnitude
+    if speed < 1 then speed = tonumber(ball:GetAttribute("Speed")) or 0 end
+
+    if mode == "Distance" then
+        return dist <= Config.HitDistance
+    end
+
+    if mode == "Velocity" or (mode == "Smart" and not targeted) then
+        -- "aimed at me": ball moving toward my HRP within a cone
+        if speed < 1 then return false end
+        local toMe = (myPos - ballPos)
+        if toMe.Magnitude < 1 then return true end
+        local cosang = vel.Unit:Dot(toMe.Unit)
+        local coneCos = math.cos(math.rad(Config.VelocityAngle))
+        if cosang < coneCos then return false end
+        -- within reach given the window
+    end
+
+    -- Smart / Attribute / (velocity confirmed) -> use time-to-impact window
+    if speed < 1 then
+        -- no speed info: fall back to a generous distance net
+        return dist <= Config.HitDistance
+    end
+    local timeToImpact = dist / speed
+    local window = (Config.ExtraBufferMs / 1000)
+    if Config.PingPrediction then window = window + getPing() end
+    return timeToImpact <= window
+end
+
+-- Auto-parry loop (Heartbeat, throttled by MaxParryHz).
+local function startParryLoop()
+    local L = Maid:loop()
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive then return end
+        if not (Config.AutoParry or Config.SpamOnHold) then return end
+
+        local minGap = 1 / math.max(1, Config.MaxParryHz)
+        if now() - ParryState.lastParry < minGap then return end
+
+        local ball = getBall()
+        if not ball then return end
+
+        local fire = false
+        if Config.SpamOnHold then
+            fire = true
+        elseif Config.AutoParry then
+            fire = shouldParry(ball)
+        end
+        if not fire then return end
+
+        if Config.Humanizer then
+            local jit = math.random(0, Config.HumanizerMaxMs) / 1000
+            if jit > 0 then task.wait(jit) end
+        end
+
+        if doDeflect() then
+            ParryState.lastParry = now()
+            if Config.NotifyOnParry and _G.__DBHub_Notify then
+                _G.__DBHub_Notify("Parry", "Deflected", 0.6)
+            end
+        end
+    end))
+end
+
+--// ═══════════════════════════════  ESP  ═════════════════════════════
+-- Drawing-based overlay (boxes/names/health/distance/tracers) + Highlight chams.
+-- Everything is pooled per player and fully cleaned on Unload / player leave.
+
+local hasDrawing = type(Drawing) == "table" and type(Drawing.new) == "function"
+
+local function newDraw(class, props)
+    if not hasDrawing then return nil end
+    local d = safe(function() return Drawing.new(class) end)
+    if not d then return nil end
+    for k, v in pairs(props or {}) do pcall(function() d[k] = v end) end
+    return d
+end
+
+local ESP = { players = {} }   -- [player] = { box, name, health, hbar, dist, tracer, highlight }
+
+local function esp_remove(plr)
+    local e = ESP.players[plr]; if not e then return end
+    for k, v in pairs(e) do
+        if k == "highlight" then safe(function() v:Destroy() end)
+        elseif v and v.Remove then safe(function() v:Remove() end) end
+    end
+    ESP.players[plr] = nil
+end
+
+local function esp_get(plr)
+    local e = ESP.players[plr]; if e then return e end
+    e = {
+        box    = newDraw("Square", { Thickness = 1, Filled = false, Visible = false, Color = Color3.new(1,1,1) }),
+        name   = newDraw("Text",   { Size = 14, Center = true, Outline = true, Visible = false, Color = Color3.new(1,1,1) }),
+        dist   = newDraw("Text",   { Size = 13, Center = true, Outline = true, Visible = false, Color = Color3.fromRGB(200,200,200) }),
+        hbar   = newDraw("Square", { Thickness = 1, Filled = true, Visible = false, Color = Color3.fromRGB(0,255,0) }),
+        hbg    = newDraw("Square", { Thickness = 1, Filled = true, Visible = false, Color = Color3.fromRGB(0,0,0) }),
+        tracer = newDraw("Line",   { Thickness = 1, Visible = false, Color = Color3.fromRGB(255,255,255) }),
+        highlight = nil,
+    }
+    ESP.players[plr] = e
+    return e
+end
+
+local function esp_hideAll(e)
+    for k, v in pairs(e) do
+        if k ~= "highlight" and v then pcall(function() v.Visible = false end) end
+    end
+    if e.highlight then pcall(function() e.highlight.Enabled = false end) end
+end
+
+local function teamColorOf(plr)
+    if plr.Team and Config.ESP_TeamColor then
+        return plr.TeamColor and plr.TeamColor.Color or Color3.new(1,1,1)
+    end
+    return nil
+end
+
+local function updatePlayerESP()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local e = esp_get(plr)
+            local char = plr.Character
+            local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+            local head = char and char:FindFirstChild("Head")
+            local hum  = char and char:FindFirstChildOfClass("Humanoid")
+            local show = Config.PlayerESP and hrp and head and hum and hum.Health > 0
+
+            if show then
+                local dist = (Camera.CFrame.Position - hrp.Position).Magnitude
+                if dist > Config.ESP_MaxDistance then show = false end
+            end
+
+            if not show then
+                if e then esp_hideAll(e) end
+            else
+                local col = teamColorOf(plr) or Color3.fromRGB(255,80,80)
+                -- project top/bottom of character for a tight box
+                local topPos  = (head.Position + Vector3.new(0, 1.5, 0))
+                local botPos  = (hrp.Position  - Vector3.new(0, 3.0, 0))
+                local topV, onT = Camera:WorldToViewportPoint(topPos)
+                local botV, onB = Camera:WorldToViewportPoint(botPos)
+                local onScreen = (topV.Z > 0 and botV.Z > 0)
+
+                if not onScreen then
+                    esp_hideAll(e)
+                else
+                    local h = math.abs(botV.Y - topV.Y)
+                    local w = h * 0.6
+                    local x = topV.X - w/2
+                    local y = topV.Y
+                    local dist = (Camera.CFrame.Position - hrp.Position).Magnitude
+
+                    -- Box
+                    if e.box then
+                        e.box.Visible = Config.ESP_Boxes
+                        if Config.ESP_Boxes then
+                            e.box.Size = Vector2.new(w, h); e.box.Position = Vector2.new(x, y); e.box.Color = col
+                        end
+                    end
+                    -- Name
+                    if e.name then
+                        e.name.Visible = Config.ESP_Names
+                        if Config.ESP_Names then
+                            e.name.Text = plr.DisplayName ~= "" and plr.DisplayName or plr.Name
+                            e.name.Position = Vector2.new(topV.X, y - 16); e.name.Color = col
+                        end
+                    end
+                    -- Distance
+                    if e.dist then
+                        e.dist.Visible = Config.ESP_Distance
+                        if Config.ESP_Distance then
+                            e.dist.Text = string.format("%dm", math.floor(dist))
+                            e.dist.Position = Vector2.new(topV.X, y + h + 2)
+                        end
+                    end
+                    -- Health bar (left side)
+                    if e.hbar and e.hbg then
+                        local showHp = Config.ESP_Health
+                        e.hbg.Visible = showHp; e.hbar.Visible = showHp
+                        if showHp then
+                            local pct = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
+                            e.hbg.Size = Vector2.new(3, h); e.hbg.Position = Vector2.new(x - 6, y)
+                            e.hbar.Size = Vector2.new(3, h * pct)
+                            e.hbar.Position = Vector2.new(x - 6, y + h * (1 - pct))
+                            e.hbar.Color = Color3.fromRGB(math.floor(255*(1-pct)), math.floor(255*pct), 0)
+                        end
+                    end
+                    -- Tracer
+                    if e.tracer then
+                        e.tracer.Visible = Config.ESP_Tracers
+                        if Config.ESP_Tracers then
+                            local vp = Camera.ViewportSize
+                            e.tracer.From = Vector2.new(vp.X/2, vp.Y)
+                            e.tracer.To   = Vector2.new(botV.X, botV.Y)
+                            e.tracer.Color = col
+                        end
+                    end
+                    -- Highlight chams
+                    local wantHL = Config.ESP_Highlight
+                        or (Config.ESP_TargetGlow and getBallTarget(getBall()) == plr)
+                    if wantHL and char then
+                        if not e.highlight then
+                            e.highlight = Instance.new("Highlight")
+                            e.highlight.FillTransparency = 0.5
+                            e.highlight.OutlineTransparency = 0
+                            e.highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                            e.highlight.Parent = char
+                        end
+                        e.highlight.Adornee = char
+                        e.highlight.Enabled = true
+                        local glow = (Config.ESP_TargetGlow and getBallTarget(getBall()) == plr)
+                        e.highlight.FillColor    = glow and Color3.fromRGB(255,0,0) or col
+                        e.highlight.OutlineColor = glow and Color3.fromRGB(255,255,0) or col
+                    elseif e.highlight then
+                        e.highlight.Enabled = false
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- Ball ESP: highlight + distance billboard on the live ball.
+local ballHL, ballBillboard, ballLabel
+local function cleanBallESP()
+    if ballHL then safe(function() ballHL:Destroy() end); ballHL = nil end
+    if ballBillboard then safe(function() ballBillboard:Destroy() end); ballBillboard = nil end
+    ballLabel = nil
+end
+local function updateBallESP()
+    local ball = getBall()
+    if not (Config.BallESP or Config.BallChams) or not ball then
+        if ballHL then ballHL.Enabled = false end
+        if ballBillboard then ballBillboard.Enabled = false end
+        return
+    end
+    if not ballHL then
+        ballHL = Instance.new("Highlight")
+        ballHL.FillTransparency = Config.BallChams and 0.25 or 0.6
+        ballHL.OutlineTransparency = 0
+        ballHL.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    end
+    ballHL.Adornee = ball
+    ballHL.Parent = ball
+    ballHL.Enabled = true
+    local tgt = getBallTarget(ball)
+    local mine = (tgt == LocalPlayer)
+    ballHL.FillColor    = mine and Color3.fromRGB(255,0,0) or Color3.fromRGB(80,160,255)
+    ballHL.OutlineColor = mine and Color3.fromRGB(255,255,0) or Color3.fromRGB(255,255,255)
+    ballHL.FillTransparency = Config.BallChams and 0.25 or 0.6
+
+    if Config.BallESP then
+        if not ballBillboard then
+            ballBillboard = Instance.new("BillboardGui")
+            ballBillboard.Size = UDim2.fromOffset(170, 20)
+            ballBillboard.AlwaysOnTop = true
+            ballBillboard.StudsOffset = Vector3.new(0, 2.2, 0)
+            ballLabel = Instance.new("TextLabel")
+            ballLabel.Size = UDim2.fromScale(1,1)
+            ballLabel.BackgroundTransparency = 1
+            ballLabel.Font = Enum.Font.GothamBold
+            ballLabel.TextSize = 13
+            ballLabel.TextStrokeTransparency = 0
+            ballLabel.TextColor3 = Color3.new(1,1,1)
+            ballLabel.Parent = ballBillboard
+        end
+        ballBillboard.Adornee = ball
+        ballBillboard.Parent = ball
+        ballBillboard.Enabled = true
+        local char = LocalPlayer.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+        local d = hrp and math.floor((ball.Position - hrp.Position).Magnitude) or 0
+        local spd = math.floor((safe(function() return ball.AssemblyLinearVelocity.Magnitude end) or 0))
+        local who = tgt and (tgt.DisplayName ~= "" and tgt.DisplayName or tgt.Name) or "—"
+        ballLabel.Text = string.format("BALL  %dm  |  %d spd\n→ %s", d, spd, who)
+        ballLabel.TextColor3 = mine and Color3.fromRGB(255,90,90) or Color3.fromRGB(120,200,255)
+    elseif ballBillboard then
+        ballBillboard.Enabled = false
+    end
+end
+
+local function startESPLoop()
+    local L = Maid:loop()
+    Maid:conn(RunService.RenderStepped:Connect(function()
+        if not L.alive then return end
+        safe(updateBallESP)
+        -- Always run: Drawing overlays self-guard (nil when no Drawing API),
+        -- and the Highlight-based player/target chams need no Drawing at all.
+        safe(updatePlayerESP)
+    end))
+    Maid:conn(Players.PlayerRemoving:Connect(function(p) esp_remove(p) end))
+end
+
+--// ═════════════════════════════  MOVEMENT  ══════════════════════════
+local function getHum()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChildOfClass("Humanoid"), c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function applyWalkJump()
+    local hum = getHum()
+    if not hum then return end
+    if Config.WalkSpeedOn then pcall(function() hum.WalkSpeed  = Config.WalkSpeed end) end
+    if Config.JumpPowerOn then
+        pcall(function() hum.UseJumpPower = true; hum.JumpPower = Config.JumpPower end)
+    end
+end
+
+local function startMovementLoops()
+    -- re-apply speed/jump each frame (cheap, beats re-apply-on-change races)
+    local L = Maid:loop()
+    Maid:conn(RunService.Heartbeat:Connect(function(dt)
+        if not L.alive then return end
+        if Config.WalkSpeedOn or Config.JumpPowerOn then safe(applyWalkJump) end
+        if Config.Spinbot then
+            local _, hrp = getHum()
+            if hrp then
+                safe(function()
+                    hrp.CFrame = hrp.CFrame * CFrame.Angles(0, Config.SpinbotSpeed * (dt or 0.016), 0)
+                end)
+            end
+        end
+    end))
+    -- infinite jump
+    Maid:conn(UserInputService.JumpRequest:Connect(function()
+        if not L.alive or not Config.InfiniteJump then return end
+        local hum = getHum()
+        if hum then safe(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end) end
+    end))
+    -- re-apply on respawn
+    Maid:conn(LocalPlayer.CharacterAdded:Connect(function()
+        task.wait(0.6); safe(applyWalkJump)
+    end))
+end
+
+--// ════════════════════════════  VISUALS  ════════════════════════════
+local savedFOV = Camera.FieldOfView
+local fbStore  = nil
+local function startVisualLoops()
+    local L = Maid:loop()
+    Maid:conn(RunService.RenderStepped:Connect(function()
+        if not L.alive then return end
+        if Config.FOVOn then pcall(function() Camera.FieldOfView = Config.FOV end) end
+    end))
+    -- FullBright
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive then return end
+        if Config.FullBright then
+            pcall(function()
+                Lighting.Brightness   = 2
+                Lighting.ClockTime    = 14
+                Lighting.FogEnd       = 1e9
+                Lighting.GlobalShadows= false
+                Lighting.Ambient      = Color3.fromRGB(180,180,180)
+            end)
+        end
+    end))
+    -- Remove others' particle spam for FPS (never touches our own character)
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.RemoveParticles then return end
+        local myChar = LocalPlayer.Character
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if (d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke") or d:IsA("Fire")) then
+                if not (myChar and d:IsDescendantOf(myChar)) then
+                    pcall(function() d.Enabled = false end)
+                end
+            end
+        end
+    end))
+end
+
+--// ═════════════════════════════  ANTI-AFK  ══════════════════════════
+local function startAntiAFK()
+    local vu = safe(function() return game:GetService("VirtualUser") end)
+    if not vu then return end
+    Maid:conn(LocalPlayer.Idled:Connect(function()
+        if not Config.AntiAFK then return end
+        safe(function()
+            vu:CaptureController()
+            vu:ClickButton2(Vector2.new())
+        end)
+    end))
+end
+
+--// ══════════════════════════════  UNLOAD  ═══════════════════════════
+local WindowRef           -- forward decl so Unload can close it
+local function Unload()
+    Maid:clean()
+    cleanBallESP()
+    for plr in pairs(ESP.players) do esp_remove(plr) end
+    ESP.players = {}
+    -- restore the world we touched
+    pcall(function() Camera.FieldOfView = savedFOV end)
+    local hum = getHum()
+    if hum then pcall(function() hum.WalkSpeed = 16; hum.JumpPower = 50 end) end
+    if ballHL then safe(function() ballHL:Destroy() end) end
+    if WindowRef then
+        safe(function() WindowRef:Unload() end)
+        safe(function() WindowRef:Destroy() end)   -- harmless if Unload already did it
+    end
+    if _G.__DBHub_KillGui then safe(function() _G.__DBHub_KillGui:Destroy() end); _G.__DBHub_KillGui = nil end
+    if getgenv then
+        local g = getgenv(); g.DeathBallHub_Loaded = nil; g.DeathBallHub_Unload = nil
+    end
+    _G.__DBHub_Notify = nil
+end
+
+--// ═══════════════════════  FLOATING KILL BUTTON  ════════════════════
+local function makeKillButton()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "DBHub_Kill"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 9999
+    pcall(function()
+        gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+    end)
+    if not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+    _G.__DBHub_KillGui = gui
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.fromOffset(104, 30)
+    btn.Position = UDim2.new(0.5, -52, 0, 6)
+    btn.BackgroundColor3 = Color3.fromRGB(190, 40, 40)
+    btn.Text = "DESTROY HUB"
+    btn.TextColor3 = Color3.new(1,1,1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.BorderSizePixel = 0
+    btn.Parent = gui
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    btn.MouseButton1Click:Connect(function() pcall(Unload) end)
+end
+
+--// ═══════════════════════════  RAYFIELD GEN 2  ══════════════════════
+local okUI, Rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+end)
+
+local function runHeadless(reason)
+    warn("[Death Ball Hub] " .. reason .. " — running headless. Tweak via getgenv().DeathBallHub_Config.")
+    if getgenv then getgenv().DeathBallHub_Config = Config end
+    makeKillButton()
+    startParryLoop(); startESPLoop(); startMovementLoops(); startVisualLoops(); startAntiAFK()
+    if getgenv then
+        local g = getgenv(); g.DeathBallHub_Loaded = true; g.DeathBallHub_Unload = Unload
+    end
+end
+
+if not okUI or not Rayfield then
+    runHeadless("Rayfield Gen 2 failed to load")
+    return
+end
+
+-- Build the window; if even this fails, fall back to headless.
+local Window = select(2, pcall(function()
+    return Rayfield:CreateWindow({
+        name          = "Death Ball Hub",
+        subtitle      = "built from game dump",
+        theme         = "cobalt",
+        sidebarLayout = true,
+        showName      = "Death Ball",
+    })
+end))
+if not Window then
+    runHeadless("Rayfield window creation failed")
+    return
+end
+WindowRef = Window
+
+_G.__DBHub_Notify = function(t, c, d)
+    pcall(function() Window:Notify({ title = t, content = c, duration = d or 2 }) end)
+end
+
+-- ── Safe element builders ───────────────────────────────────────────
+-- Every Rayfield call is pcall-guarded so one odd signature on a given
+-- build can never abort the whole hub. Returns the handle or nil.
+local function Tab(name, icon)
+    local ok, t = pcall(function() return Window:CreateTab({ name = name, icon = icon }) end)
+    if ok and t then return t end
+    -- fall back to no-icon
+    local ok2, t2 = pcall(function() return Window:CreateTab({ name = name }) end)
+    return ok2 and t2 or nil
+end
+local function Section(tab, name)
+    if not tab then return end
+    pcall(function() tab:CreateSection({ name = name }) end)
+end
+local function Button(tab, props)
+    if not tab then return end
+    pcall(function() return tab:CreateButton(props) end)
+end
+local function Toggle(tab, props)
+    if not tab then return nil end
+    local ok, h = pcall(function() return tab:CreateToggle(props) end)
+    return ok and h or nil
+end
+local function Slider(tab, props)
+    if not tab then return nil end
+    local ok, h = pcall(function() return tab:CreateSlider(props) end)
+    return ok and h or nil
+end
+local function Dropdown(tab, props)
+    if not tab then return nil end
+    local ok, h = pcall(function() return tab:CreateDropdown(props) end)
+    return ok and h or nil
+end
+local function Text(tab, props)
+    if not tab then return end
+    -- "Text" element signature isn't in the docs; try a few shapes.
+    if pcall(function() return tab:CreateText(props) end) then return end
+    if pcall(function() return tab:CreateParagraph(props) end) then return end
+    pcall(function() return tab:CreateText({ name = props.name or props.title }) end)
+end
+
+-- Common keycodes offered where a key must be chosen (documented Dropdown).
+local KEY_CHOICES = { "E","Q","F","R","T","G","V","C","X","Z","LeftShift","RightShift","LeftControl","B","H" }
+
+-- ── COMBAT TAB ──────────────────────────────────────────────────────
+local Combat = Tab("Combat", 93364949241311)
+Section(Combat, "Auto Parry")
+Toggle(Combat, { name = "Auto Parry", description = "Auto-deflect the ball (simulates real M1 input)",
+    value = false, callback = function(v) Config.AutoParry = v end })
+Dropdown(Combat, { name = "Parry Mode", options = { "Smart", "Attribute", "Velocity", "Distance" },
+    value = "Smart", callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.ParryMode = v end
+    end })
+Toggle(Combat, { name = "Only When Targeted", description = "Only parry when the ball is aimed at you",
+    value = true, callback = function(v) Config.OnlyWhenTargeted = v end })
+Toggle(Combat, { name = "Ping Prediction", description = "Add live ping to the deflect window",
+    value = true, callback = function(v) Config.PingPrediction = v end })
+Slider(Combat, { name = "Extra Lead", range = { 0, 200 }, increment = 1, value = 30, suffix = "ms",
+    callback = function(v) Config.ExtraBufferMs = v end })
+Slider(Combat, { name = "Hit Distance", description = "Distance mode / safety net", range = { 4, 60 },
+    increment = 1, value = 18, suffix = " studs", callback = function(v) Config.HitDistance = v end })
+Slider(Combat, { name = "Max Parry Rate", range = { 4, 40 }, increment = 1, value = 18, suffix = " Hz",
+    callback = function(v) Config.MaxParryHz = v end })
+Slider(Combat, { name = "Velocity Cone", range = { 5, 80 }, increment = 1, value = 32, suffix = "°",
+    callback = function(v) Config.VelocityAngle = v end })
+
+Section(Combat, "Humanizer / Feedback")
+Toggle(Combat, { name = "Humanizer", description = "Tiny random delay so timing isn't robotic",
+    value = false, callback = function(v) Config.Humanizer = v end })
+Slider(Combat, { name = "Humanizer Max", range = { 1, 60 }, increment = 1, value = 12, suffix = "ms",
+    callback = function(v) Config.HumanizerMaxMs = v end })
+Toggle(Combat, { name = "Notify On Parry", value = false,
+    callback = function(v) Config.NotifyOnParry = v end })
+
+Section(Combat, "Manual")
+Toggle(Combat, { name = "Spam On Hold", description = "Hold the manual key to spam deflect",
+    value = false, callback = function(v) Config.SpamOnHold = v end })
+Dropdown(Combat, { name = "Manual Parry Key", options = KEY_CHOICES, value = "E",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        local kc = v and Enum.KeyCode[v]
+        if kc then Config.ManualParryKey = kc end
+    end })
+
+-- ── ESP TAB ─────────────────────────────────────────────────────────
+local EspTab = Tab("ESP", 10709769488)
+Section(EspTab, "Ball")
+Toggle(EspTab, { name = "Ball ESP", description = "Highlight + distance/speed/target label",
+    value = false, callback = function(v) Config.BallESP = v if not v then cleanBallESP() end end })
+Toggle(EspTab, { name = "Ball Chams", description = "Solid see-through fill on the ball",
+    value = false, callback = function(v) Config.BallChams = v end })
+
+Section(EspTab, "Players")
+if not hasDrawing then
+    Text(EspTab, { name = "Note", title = "Note",
+        body = "No Drawing API on this executor — only Highlight-based ESP works (Boxes/Names/Tracers off).",
+        content = "No Drawing API on this executor — only Highlight-based ESP works." })
+end
+Toggle(EspTab, { name = "Player ESP", value = false, callback = function(v) Config.PlayerESP = v end })
+Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
+Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
+Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
+Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
+Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
+Toggle(EspTab, { name = "Highlight (Chams)", value = false, callback = function(v) Config.ESP_Highlight = v end })
+Toggle(EspTab, { name = "Glow Ball Target", description = "Red-glow whoever the ball is chasing",
+    value = false, callback = function(v) Config.ESP_TargetGlow = v end })
+Toggle(EspTab, { name = "Use Team Color", value = false, callback = function(v) Config.ESP_TeamColor = v end })
+Slider(EspTab, { name = "Max Distance", range = { 100, 3000 }, increment = 50, value = 1200, suffix = " studs",
+    callback = function(v) Config.ESP_MaxDistance = v end })
+
+-- ── MOVEMENT TAB ────────────────────────────────────────────────────
+local Move = Tab("Movement", 11419719842)
+Section(Move, "Speed / Jump")
+Toggle(Move, { name = "WalkSpeed", value = false, callback = function(v)
+    Config.WalkSpeedOn = v
+    if not v then local h = getHum() if h then pcall(function() h.WalkSpeed = 16 end) end end
+end })
+Slider(Move, { name = "WalkSpeed Value", range = { 16, 120 }, increment = 1, value = 16,
+    callback = function(v) Config.WalkSpeed = v end })
+Toggle(Move, { name = "JumpPower", value = false, callback = function(v)
+    Config.JumpPowerOn = v
+    if not v then local h = getHum() if h then pcall(function() h.JumpPower = 50 end) end end
+end })
+Slider(Move, { name = "JumpPower Value", range = { 50, 300 }, increment = 1, value = 50,
+    callback = function(v) Config.JumpPower = v end })
+Toggle(Move, { name = "Infinite Jump", value = false, callback = function(v) Config.InfiniteJump = v end })
+Section(Move, "Dodge")
+Toggle(Move, { name = "Spinbot", description = "Spin your character to dodge/juke",
+    value = false, callback = function(v) Config.Spinbot = v end })
+Slider(Move, { name = "Spin Speed", range = { 5, 120 }, increment = 1, value = 40,
+    callback = function(v) Config.SpinbotSpeed = v end })
+
+-- ── VISUALS TAB ─────────────────────────────────────────────────────
+local Vis = Tab("Visuals", 10734896206)
+Section(Vis, "Camera")
+Toggle(Vis, { name = "Custom FOV", value = false, callback = function(v)
+    Config.FOVOn = v
+    if not v then pcall(function() Camera.FieldOfView = savedFOV end) end
+end })
+Slider(Vis, { name = "FOV", range = { 40, 120 }, increment = 1, value = 70,
+    callback = function(v) Config.FOV = v end })
+Section(Vis, "World")
+Toggle(Vis, { name = "Full Bright", value = false, callback = function(v) Config.FullBright = v end })
+Toggle(Vis, { name = "Remove Particles (FPS)", description = "Disable others' hit particles",
+    value = false, callback = function(v) Config.RemoveParticles = v end })
+
+-- ── SETTINGS TAB ────────────────────────────────────────────────────
+local Set = Tab("Settings", 10734950309)
+Section(Set, "Misc")
+Toggle(Set, { name = "Anti-AFK", value = true, callback = function(v) Config.AntiAFK = v end })
+Dropdown(Set, { name = "Toggle UI Key", options = KEY_CHOICES, value = "RightShift",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        local kc = v and Enum.KeyCode[v]
+        if kc then Config.ToggleUIKey = kc end
+    end })
+Button(Set, { name = "Rejoin Server", callback = function()
+    safe(function() game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer) end)
+end })
+Button(Set, { name = "Unload Hub", callback = function() pcall(Unload) end })
+Section(Set, "About")
+Text(Set, { name = "Death Ball Hub",
+    title = "Death Ball Hub",
+    body = "Deflect = simulated real input (no honeypot remotes). Kill switch: End key, DESTROY button, or getgenv().DeathBallHub_Unload().",
+    content = "Deflect uses simulated real input. Kill switch: End key / DESTROY button / getgenv().DeathBallHub_Unload()." })
+
+--// ══════════════════════════  GLOBAL KEYS  ══════════════════════════
+local holding = false
+Maid:conn(UserInputService.InputBegan:Connect(function(input, gp)
+    if input.KeyCode == Config.ManualParryKey then holding = true end
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.End then
+        pcall(Unload); return
+    end
+    if input.KeyCode == Config.ToggleUIKey then
+        pcall(function()
+            if Window.ToggleHide then Window:ToggleHide()
+            elseif Window.Hide and Window.Show then
+                if Window.__dbHidden then Window:Show() else Window:Hide() end
+                Window.__dbHidden = not Window.__dbHidden
+            end
+        end)
+    end
+    if input.KeyCode == Config.ManualParryKey and not Config.SpamOnHold then
+        doDeflect()
+    end
+end))
+Maid:conn(UserInputService.InputEnded:Connect(function(input)
+    if input.KeyCode == Config.ManualParryKey then holding = false end
+end))
+-- Spam-on-hold: only spam while the manual key is held.
+do
+    local L = Maid:loop()
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive then return end
+        if Config.SpamOnHold and not holding then
+            ParryState.lastParry = now()   -- make the parry loop skip this frame
+        end
+    end))
+end
+
+--// ════════════════════════════  START  ══════════════════════════════
+makeKillButton()
+startParryLoop()
+startESPLoop()
+startMovementLoops()
+startVisualLoops()
+startAntiAFK()
+
+if getgenv then
+    local g = getgenv()
+    g.DeathBallHub_Loaded = true
+    g.DeathBallHub_Unload = Unload
+    g.DeathBallHub_Config = Config
+end
+
+pcall(function()
+    Window:Notify({ title = "Death Ball Hub", content = "Loaded. Auto Parry is in the Combat tab.", duration = 5 })
+end)
