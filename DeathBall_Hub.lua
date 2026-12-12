@@ -102,7 +102,7 @@ local Config = {
     Humanizer          = false,       -- tiny random jitter so timing isn't robotic
     HumanizerMaxMs     = 12,
     NotifyOnParry      = false,
-    VelocityAngle      = 32,          -- deg; velocity-mode "aimed at me" cone half-angle
+    VelocityAngle      = 16,          -- deg; "directness" cone — lower = more patient, only dead-on shots
 
     -- Manual
     ManualParryKey     = Enum.KeyCode.E,
@@ -226,6 +226,15 @@ local function getBallTarget(ball)
     return nil
 end
 
+-- Three-way target read so we can tell "aimed at someone else" (never parry a
+-- wall-bounce passing near me) apart from "no target info" (fall back to geometry).
+local function getBallTargetState(ball)
+    local t = getBallTarget(ball)
+    if t == LocalPlayer then return "me" end
+    if t ~= nil then return "other" end
+    return "unknown"
+end
+
 -- Perform the deflect by simulating the real Deflect input (M1).
 -- Tries executor mouse helpers first, then VirtualInputManager.
 local VIM = safe(function() return game:GetService("VirtualInputManager") end)
@@ -253,6 +262,15 @@ local function doDeflect()
 end
 
 -- Core decision: should we deflect this frame?
+--
+-- PATIENT + DIRECT philosophy (not proximity-based):
+--   We never block just because the ball is physically close. A ball that
+--   bounces off a wall and drifts past you is NOT coming at you, so we hold.
+--   We only deflect when the ball is genuinely CLOSING straight at you
+--   (its velocity points at your root within a tight cone) AND it will arrive
+--   inside the timing window (ping + lead). When the ball is actively
+--   targeting you (homing), the cone is relaxed because a homing ball curves
+--   in — but it must still be closing and within the window.
 local function shouldParry(ball)
     local char = LocalPlayer.Character
     local hrp  = char and char:FindFirstChild("HumanoidRootPart")
@@ -260,40 +278,53 @@ local function shouldParry(ball)
     if not (hrp and hum) or hum.Health <= 0 then return false end
     if not ball then return false end
 
-    local targeted = (getBallTarget(ball) == LocalPlayer)
-    if Config.OnlyWhenTargeted and not targeted then return false end
+    local mode    = Config.ParryMode
+    local tState  = getBallTargetState(ball)        -- "me" | "other" | "unknown"
 
-    local mode = Config.ParryMode
+    -- Aimed at someone else? Never waste the parry on their ball/bounce.
+    if Config.OnlyWhenTargeted and tState == "other" then return false end
+
     local ballPos = ball.Position
     local myPos   = hrp.Position
-    local dist    = (ballPos - myPos).Magnitude
+    local toMe    = myPos - ballPos
+    local dist    = toMe.Magnitude
+    if dist < 0.1 then return true end
+    local dir     = toMe.Unit
 
-    -- measured speed is more reliable than any attribute
-    local vel   = safe(function() return ball.AssemblyLinearVelocity end) or Vector3.zero
-    local speed = vel.Magnitude
-    if speed < 1 then speed = tonumber(ball:GetAttribute("Speed")) or 0 end
-
+    -- Legacy opt-in: pure distance (NOT recommended — causes random blocks).
     if mode == "Distance" then
         return dist <= Config.HitDistance
     end
 
-    if mode == "Velocity" or (mode == "Smart" and not targeted) then
-        -- "aimed at me": ball moving toward my HRP within a cone
-        if speed < 1 then return false end
-        local toMe = (myPos - ballPos)
-        if toMe.Magnitude < 1 then return true end
-        local cosang = vel.Unit:Dot(toMe.Unit)
-        local coneCos = math.cos(math.rad(Config.VelocityAngle))
-        if cosang < coneCos then return false end
-        -- within reach given the window
-    end
+    -- Need real motion. A still/near ball is not "coming to you" — be patient.
+    local vel   = safe(function() return ball.AssemblyLinearVelocity end) or Vector3.zero
+    local speed = vel.Magnitude
+    if speed < 1 then return false end
 
-    -- Smart / Attribute / (velocity confirmed) -> use time-to-impact window
-    if speed < 1 then
-        -- no speed info: fall back to a generous distance net
-        return dist <= Config.HitDistance
+    -- Closing speed = how fast the ball is actually approaching YOU.
+    -- <= 0 means it's moving away or sideways (e.g. a wall-bounce passing by).
+    local closing = vel:Dot(dir)
+    if closing <= 0 then return false end
+
+    -- Directness: 1.0 = dead-on at your root. Lower cone = more patient.
+    local align = vel.Unit:Dot(dir)
+    local coneDeg = Config.VelocityAngle
+    if tState == "me" then
+        -- homing at us: allow for curve, but still require a real approach
+        coneDeg = math.max(coneDeg, 42)
     end
-    local timeToImpact = dist / speed
+    if mode == "Attribute" then
+        -- trust the game's targeting: only parry a ball locked onto ME
+        if tState ~= "me" then return false end
+        coneDeg = math.max(coneDeg, 55)
+    elseif mode == "Velocity" then
+        -- ignore attributes entirely; geometry only
+        coneDeg = Config.VelocityAngle
+    end
+    if align < math.cos(math.rad(coneDeg)) then return false end
+
+    -- Patience: only fire in the last moment before it reaches you.
+    local timeToImpact = dist / closing
     local window = (Config.ExtraBufferMs / 1000)
     if Config.PingPrediction then window = window + getPing() end
     return timeToImpact <= window
@@ -809,7 +840,9 @@ Slider(Combat, { name = "Hit Distance", description = "Distance mode / safety ne
     increment = 1, value = 18, suffix = " studs", callback = function(v) Config.HitDistance = v end })
 Slider(Combat, { name = "Max Parry Rate", range = { 4, 40 }, increment = 1, value = 18, suffix = " Hz",
     callback = function(v) Config.MaxParryHz = v end })
-Slider(Combat, { name = "Velocity Cone", range = { 5, 80 }, increment = 1, value = 32, suffix = "°",
+Slider(Combat, { name = "Directness Cone",
+    description = "How dead-on the ball must be before parrying. Lower = more patient / ignores wall-bounces passing near you.",
+    range = { 4, 60 }, increment = 1, value = 16, suffix = "°",
     callback = function(v) Config.VelocityAngle = v end })
 
 Section(Combat, "Humanizer / Feedback")
