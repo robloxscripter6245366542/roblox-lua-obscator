@@ -103,7 +103,7 @@ do
     -- Use Gen2's stock theme (no custom crimson palette). "default" is the
     -- standard Gen2 look; swap for "cobalt", "ember", "amethyst", "frost" or
     -- "rose" to restyle without touching anything else.
-    local RAYFIELD_THEME = "default"
+    local RAYFIELD_THEME = "cobalt"
 
     -- Wrap a Gen2 tab so this script's WindUI-style element calls work on it.
     -- Gen2 element props are lowercase; value elements save themselves unless
