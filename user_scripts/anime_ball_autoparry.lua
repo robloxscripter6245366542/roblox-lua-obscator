@@ -1,4 +1,4 @@
--- Anime Ball Hub - Auto Parry / Auto Spam  (Rayfield)
+-- Anime Ball Hub - Auto Parry / Auto Spam  (Rayfield Gen2)
 -- Requires: ReplicatedStorage.Framework.RemoteFunction ("SwordService","Block",{camLookY})
 -- Requires: workspace.Balls (folder of ball parts/models) and workspace[Player.Name].Highlight
 
@@ -42,14 +42,14 @@ if getgenv then
 end
 
 -- ============================================
--- UI LIBRARY: Rayfield (Sirius) - official Rayfield Interface Suite.
+-- UI LIBRARY: Rayfield Gen2 (Sirius) - official Rayfield Interface Suite.
 -- ============================================
--- Real Rayfield, fetched from its official source (with a raw-GitHub fallback).
+-- Real Rayfield Gen2, fetched from its official loader (preview build fallback).
 -- Executor-agnostic fetch: reuse a loader-provided HttpGet when present, else
 -- try game:HttpGet, else every common request() entry point.
 local RAYFIELD_URLS = {
-    "https://sirius.menu/rayfield",
-    "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
+    "https://sirius.menu/gen2",          -- official Rayfield Gen2 (stable)
+    "https://sirius.menu/gen2-preview",  -- rolling preview build, last resort
 }
 local _genv = (getgenv and getgenv()) or {}
 local function _httpGet(url)
@@ -100,101 +100,106 @@ end
 -- open button, and runtime background-transparency.
 local WindUI
 do
-    -- Rayfield theme keyed to the original "Crimson Glass" palette so the hub
-    -- keeps its crimson identity in Rayfield's layout.
+    -- Gen2 custom theme keyed to the original "Crimson Glass" palette so the hub
+    -- keeps its crimson identity. Gen2 custom themes are colours-only and set
+    -- just the keys they need; everything else falls back to Gen2's default,
+    -- and any ColorSequence key accepts a single Color3 (widened for us). See
+    -- docs.sirius.menu/rayfield-gen2/themes.
     local function hx(h) return Color3.fromHex(h) end
     local RAYFIELD_THEME = {
-        TextColor = hx("#FFF0F3"),
-        Background = hx("#2A0710"),
-        Topbar = hx("#3A0A14"),
-        Shadow = hx("#DC143C"),
-        NotificationBackground = hx("#2A0710"),
-        NotificationActionsBackground = hx("#FFF0F3"),
+        WindowColor = hx("#2A0710"),
+        ShadowColor = hx("#DC143C"),     -- crimson glow behind the window
+        SurfaceStroke = hx("#8B1A2B"),
+        TitlingColor = hx("#FFF0F3"),
+        ContentColor = hx("#FFD9DF"),
+        ActionColor = hx("#FF8FA3"),
+        TabColor = hx("#FFD9DF"),
         TabBackground = hx("#5A0F1E"),
         TabStroke = hx("#FF6B81"),
-        TabBackgroundSelected = hx("#DC143C"),
-        TabTextColor = hx("#FFD9DF"),
-        SelectedTabTextColor = hx("#FFFFFF"),
-        ElementBackground = hx("#4A0C18"),
-        ElementBackgroundHover = hx("#5A0F1E"),
-        SecondaryElementBackground = hx("#3A0A14"),
+        ElementGradient = hx("#4A0C18"),
         ElementStroke = hx("#8B1A2B"),
-        SecondaryElementStroke = hx("#8B1A2B"),
-        SliderBackground = hx("#8B1A2B"),
+        StatBackground = hx("#3A0A14"),
+        AccentColor = hx("#DC143C"),     -- active toggle / slider glow
+        SliderBackground = hx("#4A0C18"),
         SliderProgress = hx("#FF2E4D"),
         SliderStroke = hx("#FF6B81"),
-        ToggleBackground = hx("#3A0A14"),
-        ToggleEnabled = hx("#DC143C"),
-        ToggleDisabled = hx("#5A5A5A"),
-        ToggleEnabledStroke = hx("#FF2E4D"),
-        ToggleDisabledStroke = hx("#6A6A6A"),
-        ToggleEnabledOuterStroke = hx("#FF6B81"),
-        ToggleDisabledOuterStroke = hx("#444444"),
-        DropdownSelected = hx("#4A0C18"),
-        DropdownUnselected = hx("#2A0710"),
-        InputBackground = hx("#2A0710"),
-        InputStroke = hx("#8B1A2B"),
+        SliderHandle = hx("#FFFFFF"),
+        ToggleTrack = hx("#3A0A14"),
+        ToggleKnobOff = hx("#C8C8C8"),
+        FieldBackground = hx("#2A0710"),
+        FieldGlow = hx("#5A0F1E"),
         PlaceholderColor = hx("#E8A0AE"),
     }
 
-    -- Wrap a Rayfield tab so WindUI-style element calls work on it.
+    -- Wrap a Gen2 tab so this script's WindUI-style element calls work on it.
+    -- Gen2 element props are lowercase; value elements save themselves unless
+    -- forgetState is set, and this script keeps its OWN settings file, so we
+    -- always pass forgetState = true to avoid double-persistence / flag clashes.
     local function wrapTab(rtab)
         local T = {}
         function T:Section(c)
-            pcall(function() rtab:CreateSection((c and (c.Title or c.Name)) or "") end)
+            pcall(function() rtab:CreateSection({ name = (c and (c.Title or c.Name)) or "" }) end)
         end
         function T:Toggle(c)
             return rtab:CreateToggle({
-                Name = c.Title or "",
-                CurrentValue = c.Value and true or false,
-                Callback = function(v) if c.Callback then c.Callback(v and true or false) end end,
+                name = c.Title or "",
+                description = c.Desc,
+                value = c.Value and true or false,
+                forgetState = true,
+                callback = function(v) if c.Callback then c.Callback(v and true or false) end end,
             })
         end
         function T:Slider(c)
             local r = c.Value or {}
             return rtab:CreateSlider({
-                Name = c.Title or "",
-                Range = { r.Min or 0, r.Max or 100 },
-                Increment = c.Step or 1,
-                Suffix = "",
-                CurrentValue = r.Default or r.Min or 0,
-                Callback = function(v) if c.Callback then c.Callback(v) end end,
+                name = c.Title or "",
+                description = c.Desc,
+                range = { r.Min or 0, r.Max or 100 },
+                increment = c.Step or 1,
+                value = r.Default or r.Min or 0,
+                forgetState = true,
+                callback = function(v) if c.Callback then c.Callback(v) end end,
             })
         end
         function T:Paragraph(c)
-            local title = (c and c.Title) or ""
+            -- Gen2 has no Paragraph; CreateText carries a title + body and its
+            -- :Set(body) is exactly the live-HUD update this script needs.
             local ok, el = pcall(function()
-                return rtab:CreateParagraph({ Title = title, Content = (c and c.Desc) or "" })
+                return rtab:CreateText({ name = (c and c.Title) or "", text = (c and c.Desc) or "" })
             end)
             if not ok or type(el) ~= "table" then el = nil end
-            -- Return a stable handle whose :SetDesc the HUD updater (and nothing
-            -- else) calls each frame; it can never throw even if creation failed.
+            -- Stable handle whose :SetDesc the HUD updater (and nothing else)
+            -- calls each frame; it can never throw even if creation failed.
             return {
                 SetDesc = function(_, text)
-                    if el then pcall(function() el:Set({ Title = title, Content = text }) end) end
+                    if el then pcall(function() el:Set(text) end) end
                 end,
             }
         end
         function T:Button(c)
-            return rtab:CreateButton({ Name = c.Title or "", Callback = c.Callback or function() end })
+            return rtab:CreateButton({ name = c.Title or "", description = c.Desc, callback = c.Callback or function() end })
         end
         function T:Input(c)
             return rtab:CreateInput({
-                Name = c.Title or "",
-                CurrentValue = c.Value or "",
-                PlaceholderText = c.Placeholder or "",
-                RemoveTextAfterFocusLost = false,
-                Callback = function(text) if c.Callback then c.Callback(text) end end,
+                name = c.Title or "",
+                description = c.Desc,
+                value = c.Value or "",
+                placeholder = c.Placeholder or "",
+                forgetState = true,
+                callback = function(text) if c.Callback then c.Callback(text) end end,
             })
         end
-        function T:Image() end   -- Rayfield has no image element; the logo is skipped
+        function T:Image() end   -- Gen2 has no image element; the logo is skipped
         return T
     end
 
+    local activeWindow   -- Gen2 Notify lives on the window handle, not the library
+
     WindUI = {}
     function WindUI:Notify(t)
+        if not activeWindow then return end
         pcall(function()
-            Rayfield:Notify({ Title = t.Title, Content = t.Content, Duration = t.Duration or 3 })
+            activeWindow:Notify({ title = t.Title, content = t.Content, duration = t.Duration or 3 })
         end)
     end
     function WindUI:AddTheme() end   -- the crimson theme is passed to CreateWindow instead
@@ -202,23 +207,23 @@ do
     function WindUI:CreateWindow(cfg)
         cfg = cfg or {}
         local rwin = Rayfield:CreateWindow({
-            Name = cfg.Title or "Menu",
-            LoadingTitle = cfg.Title or "Anime Ball Hub",
-            LoadingSubtitle = cfg.Author or "",
-            Theme = RAYFIELD_THEME,
-            ToggleUIKeybind = cfg.ToggleKey or Enum.KeyCode.RightControl,
-            DisableRayfieldPrompts = true,
-            DisableBuildWarnings = true,
-            ConfigurationSaving = { Enabled = false },
+            name = cfg.Title or "Menu",
+            subtitle = cfg.Author or "",
+            theme = RAYFIELD_THEME,
+            sidebarLayout = true,
+            configuration = { autoSave = false, autoLoad = false },
         })
         if type(rwin) ~= "table" then return nil end
+        activeWindow = rwin
         local W = {}
-        function W:Tab(c) return wrapTab(rwin:CreateTab((c and c.Title) or "Tab", (c and c.Icon) or nil)) end
-        function W:SetToggleKey() end             -- set at CreateWindow time
-        function W:SetBackgroundTransparency() end -- Rayfield manages its own glass
-        function W:EditOpenButton() end            -- Rayfield has its own mobile toggle
-        function W:SelectTab() end
-        function W:Destroy() pcall(function() Rayfield:Destroy() end) end
+        -- Gen2 icons take asset ids, not Lucide names, so the old string icons
+        -- would just show nothing; drop them and rely on the tab label.
+        function W:Tab(c) return wrapTab(rwin:CreateTab({ name = (c and c.Title) or "Tab" })) end
+        function W:SetToggleKey() end              -- Gen2 has its own hide keybind
+        function W:SetBackgroundTransparency() end -- Gen2 manages its own surface
+        function W:EditOpenButton() end            -- Gen2 has its own collapsed pill
+        function W:SelectTab() end                 -- first visible tab opens itself
+        function W:Destroy() pcall(function() rwin:Unload() end) end
         return W
     end
 end
