@@ -89,7 +89,7 @@ local CONFIG = {
     -- pieces (no links to open). Paste a chunk, press ] for the next (or [
     -- for the previous, or getgenv().MobileDumper_Next()), repeat. ON by
     -- default; when on, it is used instead of the upload/link flow.
-    CopyChunks     = true,
+    CopyChunks     = false,
     ClipChunkSize  = 800000,     -- bytes per clipboard chunk (safe paste size)
 
     -- Upload (fallback when CopyChunks is off): POST the code to a paste host
