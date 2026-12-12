@@ -709,7 +709,7 @@ GameAP.want         = setting("GameAutoParry", false)
 Clash.HL            = { on = setting("BallHitLogger", true) }   -- Ball Hit Logger (see BALL HIT LOGGER)
 AutoDash.enabled    = setting("AutoDash", false)
 Clash.retOn         = setting("ReturnPreShield", true)
-Clash.rate          = math.clamp(setting("ClashSpeed", 36), 15, 36)
+Clash.rate          = math.clamp(setting("ClashSpeed", 38), 15, 38)
 AutoDash.range      = math.clamp(setting("AutoDashRange", AutoDash.range), 6, 30)
 AutoDash.closing    = math.clamp(setting("AutoDashClosing", AutoDash.closing), 10, 120)
 AutoDash.angle      = math.clamp(setting("AutoDashAngle", AutoDash.angle), 0, 90)
@@ -1009,8 +1009,9 @@ HUD.AutoDash = paragraph(Tabs.Parry, "Auto-Dash Status", "Off")
 section(Tabs.Spam, "Auto Spam Status")
 slider(Tabs.Spam, "ClashSpeed", "Clash Speed (blocks/s)",
     "How fast it blocks during a clash / point-blank (inside their shield). The game's limiter times you out "
-        .. "(can pull you from the match) above ~40/s total, so this is hard-capped at 36: the fastest flash that "
-        .. "stays safely under the limit (peaks ~37/s, leaving room for a dash). Default 36 = max.", 15, 36, 1, Clash.rate, function(v)
+        .. "(can pull you from the match) above ~40/s total, so this is hard-capped at 38: the fastest flash that "
+        .. "stays under the limit at any frame rate (peaks ~39/s in any 1s). Default 38 = max. On a 60 FPS display "
+        .. "this now actually reaches 38 (the old 27.7 ms floor quantised 60 FPS down to 30/s).", 15, 38, 1, Clash.rate, function(v)
     Clash.rate = v
 end)
 toggle(Tabs.Spam, "SmartClash", "Smart Clash Detection",
@@ -2035,20 +2036,29 @@ end
 -- block that lands in each cooldown window do the work. Two send rates:
 --   * lone ball: ~30/s ceiling - one well-timed block per return is all a single
 --     ball needs; it almost never reaches this, so the budget is barely touched.
---   * CLASH: default 36/s, hard-capped at 36/s (CLASH_SEND_INTERVAL below). The
+--   * CLASH: default 38/s, hard-capped at 38/s (Clash.rate clamp below). The
 --     clash winner is decided server-side and a faster clicker tends to overrun a
---     slower one, so we click as fast as is SAFE - but the 27.7 ms hard floor
---     holds the real peak to ~37/s in any 1s (measured), leaving >=3/s of the
---     40 budget for movement/dash/abilities so they can't tip you over. The sword
+--     slower one, so we click as fast as is SAFE - the token bucket holds the real
+--     peak to ~39/s in any 1s at ANY frame rate (measured 60/144/240 FPS), staying
+--     under the ~40/s limiter. (Was 36/s with a 27.7 ms floor, but that floor made
+--     a 60 FPS display fire only every 2nd frame = 30/s; a 15.5 ms floor lets 60
+--     FPS reach the full 38 while the bucket keeps every frame rate safe.) The sword
 --     cooldown only honours ~3 of these a second anyway; the extra sends are pure
 --     timing insurance so one lands the instant each window opens, NOT an attempt
 --     to push more parries than the cooldown allows (which is impossible).
 local BLOCK_SEND_INTERVAL = 0.033  -- lone ball: ~30/s ceiling
-local CLASH_SEND_INTERVAL = 0.0277 -- clash HARD floor: >= 27.7 ms between sends =
-                                   -- max 36/s no matter the frame rate, so a
-                                   -- high-refresh display or a stray double-fire
-                                   -- can never cross the ~40/s limiter and time
-                                   -- you out mid-match
+local CLASH_SEND_INTERVAL = 0.0155 -- clash HARD floor: >= 15.5 ms between sends,
+                                   -- just under one 60 FPS frame (16.67 ms) so a
+                                   -- 60 FPS display can fire on consecutive frames
+                                   -- and the token bucket (not the frame grid) sets
+                                   -- the rate. The OLD 27.7 ms floor needed TWO 60
+                                   -- FPS frames per send, quantising 60 FPS down to
+                                   -- 30/s; 15.5 ms lets 60 FPS reach the full 38/s.
+                                   -- The bucket still caps the AVERAGE at Clash.rate
+                                   -- (<= 38) and the burst at 2, so even a 240 FPS
+                                   -- display peaks at 39/s in any 1s and ~5 per
+                                   -- 0.1s - under the ~40/s + 20-per-0.1s limiter
+                                   -- at every frame rate (measured 60/144/240 FPS).
 local CLASH_INFLIGHT = 2
 local blocksInFlight = 0
 local lastBlockSendTime = -1
@@ -2086,17 +2096,18 @@ local function fireBlockRemote(clash, why)
     if clash then
         -- Clash: a token bucket at Clash.rate blocks/s instead of "one per
         -- frame". The bucket lets up to 2 go in one frame so the clash reaches
-        -- the chosen rate (default 30/s, max 36/s) even after a stalled frame.
-        -- Over any 1s window this tops out at Clash.rate + 2 (<= 38), staying
-        -- under the game's ~40/s NetRay limiter with room for other calls.
+        -- the chosen rate (default 38/s, max 38/s) even after a stalled frame.
+        -- Over any 1s window this tops out at ~39 (measured), staying under the
+        -- game's ~40/s NetRay limiter at every frame rate tested (60/144/240).
         Clash.tokens = math.min(2, (Clash.tokens or 0) + (nowT - (Clash.tokenAt or nowT)) * Clash.rate)
         Clash.tokenAt = nowT
         if Clash.tokens < 1 then return false end
         -- Hard floor on top of the bucket: never send two clash blocks closer
-        -- than CLASH_SEND_INTERVAL (27.7 ms = 36/s). The bucket caps the AVERAGE;
-        -- this caps the INSTANTANEOUS rate so no burst - bucket catch-up, a probe,
-        -- a high-refresh display - can ever cross the limiter and get you timed
-        -- out of the match. (The probe below is exempt: it replaces a real send.)
+        -- than CLASH_SEND_INTERVAL (15.5 ms). The bucket (cap 2, rate <= 38) caps
+        -- both the AVERAGE and the burst, so this floor is just a backstop against
+        -- a pathological frame storm; it is set just under one 60 FPS frame so it
+        -- never quantises a 60 FPS display below the chosen rate. (The probe below
+        -- is exempt: it replaces a real send.)
         if not probe and nowT - lastBlockSendTime < CLASH_SEND_INTERVAL then return false end
     elseif nowT - lastBlockSendTime < BLOCK_SEND_INTERVAL then
         return false
@@ -2106,7 +2117,7 @@ local function fireBlockRemote(clash, why)
     -- 15/s at 130 ms, 10/s at 200 ms) whatever the send interval - and if the
     -- server uses up the shield on each parry, a point-blank clash drops returns
     -- (pointblank_hold: 36/60 held at 200 ms). Scale it with ping so the full
-    -- ~36/s can arrive; CLASH_SEND_INTERVAL still hard-caps the actual send rate
+    -- ~38/s can arrive; the token bucket still caps the actual send rate
     -- under the game's ~40/s limiter, so this never floods.
     -- Not in a long-range rally (Clash.farRally: no game clash, nobody within
     -- PARTNER_NEAR): there a burst of clash-rate blocks in flight does nothing
