@@ -725,11 +725,6 @@ end
 -- ============================================
 -- WINDOW + THEME
 -- ============================================
--- "Crimson Glass": a see-through crimson window (Acrylic blur + transparent
--- background) with tinted glass panels, a crimson glow shadow and bright
--- crimson accents. Every glass surface is a translucent red tint, not grey.
--- Window see-through amount (0 = solid, 0.9 = almost clear); default 0.4.
-local glassTransparency = math.clamp(setting("GlassTransparency", 0.4), 0, 0.9)
 do -- scoped so the helpers don't count toward the main chunk's 200-local cap
 local function hex(h) return Color3.fromHex(h) end
 pcall(function()
@@ -821,8 +816,6 @@ if not okWin or type(Window) ~= "table" then
     return warn("[Anime Ball Hub] failed to create window: " .. tostring(Window))
 end
 pcall(function() Window:SetToggleKey(Enum.KeyCode.RightControl) end)
-pcall(function() WindUI:SetTheme("CrimsonGlass") end)  -- re-apply in case the window reset it
-pcall(function() Window:SetBackgroundTransparency(glassTransparency) end)
 -- Floating open button (needed on mobile, where there is no keyboard toggle).
 pcall(function()
     Window:EditOpenButton({
@@ -1057,12 +1050,6 @@ toggle(Tabs.Visuals, "ShowSpeedLabel", "Show Ball Speed Labels",
         end
         billboardCache = {}
     end
-end)
-section(Tabs.Visuals, "Menu Glass")
-slider(Tabs.Visuals, "GlassTransparency", "Glass Transparency",
-    "How see-through the crimson glass window is (0 = solid)", 0, 0.9, 0.05, glassTransparency, function(v)
-    glassTransparency = v
-    pcall(function() Window:SetBackgroundTransparency(v) end)
 end)
 paragraph(Tabs.Visuals, "Color Guide",
     "Crimson = Normal Mode\nGold = High Speed Mode\nEmerald = Player Detectors\nAmber = Ball Velocity")
