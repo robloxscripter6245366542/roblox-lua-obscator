@@ -1,4 +1,4 @@
--- Anime Ball Hub - Auto Parry / Auto Spam  (WindUI)
+-- Anime Ball Hub - Auto Parry / Auto Spam  (Rayfield)
 -- Requires: ReplicatedStorage.Framework.RemoteFunction ("SwordService","Block",{camLookY})
 -- Requires: workspace.Balls (folder of ball parts/models) and workspace[Player.Name].Highlight
 
@@ -42,14 +42,14 @@ if getgenv then
 end
 
 -- ============================================
--- UI LIBRARY: WindUI (Footagesus)
+-- UI LIBRARY: Rayfield (Sirius) - official Rayfield Interface Suite.
 -- ============================================
--- Real WindUI, fetched from its official release (with a mirror fallback).
+-- Real Rayfield, fetched from its official source (with a raw-GitHub fallback).
 -- Executor-agnostic fetch: reuse a loader-provided HttpGet when present, else
 -- try game:HttpGet, else every common request() entry point.
-local WINDUI_URLS = {
-    "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
-    "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+local RAYFIELD_URLS = {
+    "https://sirius.menu/rayfield",
+    "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
 }
 local _genv = (getgenv and getgenv()) or {}
 local function _httpGet(url)
@@ -68,8 +68,8 @@ local function _httpGet(url)
     return nil
 end
 local _loadstring = loadstring or _genv.loadstring
-local WindUI, windErr = nil, "no source"
-for _, url in ipairs(WINDUI_URLS) do
+local Rayfield, uiErr = nil, "no source"
+for _, url in ipairs(RAYFIELD_URLS) do
     local ok, lib = pcall(function()
         local src = _httpGet(url)
         if not src then error("download failed") end
@@ -77,16 +77,150 @@ for _, url in ipairs(WINDUI_URLS) do
         if not fn then error(cerr) end
         return fn()
     end)
-    if ok and type(lib) == "table" then WindUI = lib break end
-    windErr = lib
+    if ok and type(lib) == "table" then Rayfield = lib break end
+    uiErr = lib
 end
-if not WindUI then
+if not Rayfield then
     pcall(function()
         game:GetService("StarterGui"):SetCore("SendNotification", {
-            Title = "Anime Ball Hub", Text = "WindUI failed to load: " .. tostring(windErr), Duration = 8,
+            Title = "Anime Ball Hub", Text = "Rayfield failed to load: " .. tostring(uiErr), Duration = 8,
         })
     end)
-    return warn("[Anime Ball Hub] WindUI failed to load: " .. tostring(windErr))
+    return warn("[Anime Ball Hub] Rayfield failed to load: " .. tostring(uiErr))
+end
+
+-- ---- Rayfield compatibility shim -------------------------------------------
+-- The rest of this script was written against WindUI's element API. Rather than
+-- rewrite every call site, we expose the same surface (Window:Tab; tab:Section/
+-- Toggle/Slider/Paragraph/Button/Input/Image; a Paragraph's :SetDesc for live
+-- HUD updates) on top of Rayfield, so all the parry / visuals / stats logic
+-- below is untouched and only the LOOK changes. WindUI extras Rayfield has no
+-- equivalent for degrade to harmless no-ops: per-element Desc on toggles and
+-- sliders (Rayfield shows the Name only), the cosmetic logo Image, the floating
+-- open button, and runtime background-transparency.
+local WindUI
+do
+    -- Rayfield theme keyed to the original "Crimson Glass" palette so the hub
+    -- keeps its crimson identity in Rayfield's layout.
+    local function hx(h) return Color3.fromHex(h) end
+    local RAYFIELD_THEME = {
+        TextColor = hx("#FFF0F3"),
+        Background = hx("#2A0710"),
+        Topbar = hx("#3A0A14"),
+        Shadow = hx("#DC143C"),
+        NotificationBackground = hx("#2A0710"),
+        NotificationActionsBackground = hx("#FFF0F3"),
+        TabBackground = hx("#5A0F1E"),
+        TabStroke = hx("#FF6B81"),
+        TabBackgroundSelected = hx("#DC143C"),
+        TabTextColor = hx("#FFD9DF"),
+        SelectedTabTextColor = hx("#FFFFFF"),
+        ElementBackground = hx("#4A0C18"),
+        ElementBackgroundHover = hx("#5A0F1E"),
+        SecondaryElementBackground = hx("#3A0A14"),
+        ElementStroke = hx("#8B1A2B"),
+        SecondaryElementStroke = hx("#8B1A2B"),
+        SliderBackground = hx("#8B1A2B"),
+        SliderProgress = hx("#FF2E4D"),
+        SliderStroke = hx("#FF6B81"),
+        ToggleBackground = hx("#3A0A14"),
+        ToggleEnabled = hx("#DC143C"),
+        ToggleDisabled = hx("#5A5A5A"),
+        ToggleEnabledStroke = hx("#FF2E4D"),
+        ToggleDisabledStroke = hx("#6A6A6A"),
+        ToggleEnabledOuterStroke = hx("#FF6B81"),
+        ToggleDisabledOuterStroke = hx("#444444"),
+        DropdownSelected = hx("#4A0C18"),
+        DropdownUnselected = hx("#2A0710"),
+        InputBackground = hx("#2A0710"),
+        InputStroke = hx("#8B1A2B"),
+        PlaceholderColor = hx("#E8A0AE"),
+    }
+
+    -- Wrap a Rayfield tab so WindUI-style element calls work on it.
+    local function wrapTab(rtab)
+        local T = {}
+        function T:Section(c)
+            pcall(function() rtab:CreateSection((c and (c.Title or c.Name)) or "") end)
+        end
+        function T:Toggle(c)
+            return rtab:CreateToggle({
+                Name = c.Title or "",
+                CurrentValue = c.Value and true or false,
+                Callback = function(v) if c.Callback then c.Callback(v and true or false) end end,
+            })
+        end
+        function T:Slider(c)
+            local r = c.Value or {}
+            return rtab:CreateSlider({
+                Name = c.Title or "",
+                Range = { r.Min or 0, r.Max or 100 },
+                Increment = c.Step or 1,
+                Suffix = "",
+                CurrentValue = r.Default or r.Min or 0,
+                Callback = function(v) if c.Callback then c.Callback(v) end end,
+            })
+        end
+        function T:Paragraph(c)
+            local title = (c and c.Title) or ""
+            local ok, el = pcall(function()
+                return rtab:CreateParagraph({ Title = title, Content = (c and c.Desc) or "" })
+            end)
+            if not ok or type(el) ~= "table" then el = nil end
+            -- Return a stable handle whose :SetDesc the HUD updater (and nothing
+            -- else) calls each frame; it can never throw even if creation failed.
+            return {
+                SetDesc = function(_, text)
+                    if el then pcall(function() el:Set({ Title = title, Content = text }) end) end
+                end,
+            }
+        end
+        function T:Button(c)
+            return rtab:CreateButton({ Name = c.Title or "", Callback = c.Callback or function() end })
+        end
+        function T:Input(c)
+            return rtab:CreateInput({
+                Name = c.Title or "",
+                CurrentValue = c.Value or "",
+                PlaceholderText = c.Placeholder or "",
+                RemoveTextAfterFocusLost = false,
+                Callback = function(text) if c.Callback then c.Callback(text) end end,
+            })
+        end
+        function T:Image() end   -- Rayfield has no image element; the logo is skipped
+        return T
+    end
+
+    WindUI = {}
+    function WindUI:Notify(t)
+        pcall(function()
+            Rayfield:Notify({ Title = t.Title, Content = t.Content, Duration = t.Duration or 3 })
+        end)
+    end
+    function WindUI:AddTheme() end   -- the crimson theme is passed to CreateWindow instead
+    function WindUI:SetTheme() end
+    function WindUI:CreateWindow(cfg)
+        cfg = cfg or {}
+        local rwin = Rayfield:CreateWindow({
+            Name = cfg.Title or "Menu",
+            LoadingTitle = cfg.Title or "Anime Ball Hub",
+            LoadingSubtitle = cfg.Author or "",
+            Theme = RAYFIELD_THEME,
+            ToggleUIKeybind = cfg.ToggleKey or Enum.KeyCode.RightControl,
+            DisableRayfieldPrompts = true,
+            DisableBuildWarnings = true,
+            ConfigurationSaving = { Enabled = false },
+        })
+        if type(rwin) ~= "table" then return nil end
+        local W = {}
+        function W:Tab(c) return wrapTab(rwin:CreateTab((c and c.Title) or "Tab", (c and c.Icon) or nil)) end
+        function W:SetToggleKey() end             -- set at CreateWindow time
+        function W:SetBackgroundTransparency() end -- Rayfield manages its own glass
+        function W:EditOpenButton() end            -- Rayfield has its own mobile toggle
+        function W:SelectTab() end
+        function W:Destroy() pcall(function() Rayfield:Destroy() end) end
+        return W
+    end
 end
 
 -- Notifications are suppressed until the UI is fully built: some WindUI builds
