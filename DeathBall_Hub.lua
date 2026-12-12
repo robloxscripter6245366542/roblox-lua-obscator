@@ -49,6 +49,122 @@ local Stats              = game:FindService("Stats")
 local LocalPlayer        = Players.LocalPlayer
 local Camera             = Workspace.CurrentCamera
 
+--// ─────────────────────  EXECUTOR COMPAT LAYER  ─────────────────────
+-- Different executors (Delta, Volt, Xeno, Potassium, Synapse, Fluxus, AWP,
+-- Codex, Krnl, Wave, Solara, Swift, Electron, Hydrogen, Macsploit/Hydrogen-M,
+-- Celery, Arceus, …) expose different globals. We never assume a specific one:
+-- every capability is feature-detected with graceful fallbacks, so the hub runs
+-- anywhere that supports the baseline (loadstring + a mouse-click or
+-- VirtualInputManager). Missing capabilities just disable the feature that needs
+-- them instead of erroring the whole script.
+local Compat = {}
+do
+    -- Resolve the global environment safely. getgenv() is the executor's shared
+    -- global table (where mouse1click, gethui, writefile, … live); fall back to
+    -- getfenv(0), then _G. Each step is pcall-guarded so an executor that
+    -- sandboxes one of them can never crash the hub at load.
+    local ENV = _G or {}
+    do
+        local ok, e = pcall(function() return getgenv and getgenv() end)
+        if ok and type(e) == "table" then ENV = e
+        else
+            local ok2, e2 = pcall(function() return getfenv and getfenv(0) end)
+            if ok2 and type(e2) == "table" then ENV = e2 end
+        end
+    end
+    -- Read a named global by name, tolerating any access error.
+    local function G(name)
+        local ok, v = pcall(function() return ENV[name] end)
+        if ok and v ~= nil then return v end
+        local ok2, v2 = pcall(function() return _G and _G[name] end)
+        if ok2 then return v2 end
+        return nil
+    end
+    local function firstFn(...)                 -- first callable from a list of values
+        for _, f in ipairs({ ... }) do if type(f) == "function" then return f end end
+        return nil
+    end
+    local synTbl = G("syn")
+
+    -- Executor name (best-effort, for the UI + tuning).
+    Compat.name = (function()
+        local f = firstFn(G("identifyexecutor"), G("getexecutorname"))
+        if f then local ok, a = pcall(f); if ok and a then return tostring(a) end end
+        if G("Delta") ~= nil then return "Delta" end
+        if G("Xeno") ~= nil then return "Xeno" end
+        if G("fluxus") ~= nil then return "Fluxus" end
+        if synTbl ~= nil then return "Synapse" end
+        if G("KRNL_LOADED") ~= nil then return "KRNL" end
+        return "Unknown"
+    end)()
+
+    -- HTTP GET across the common request APIs.
+    local httpG = G("http")
+    local synReq  = (synTbl and synTbl.request) or (httpG and httpG.request)
+    local fluxTbl = G("fluxus")
+    local httpReq = firstFn(G("http_request"), G("request"),
+                            (fluxTbl and fluxTbl.request), synReq)
+    function Compat.httpGet(url)
+        -- 1) game:HttpGet (most executors hook this)
+        local ok, res = pcall(function() return game:HttpGet(url) end)
+        if ok and type(res) == "string" and #res > 0 then return res end
+        -- 2) a request() style API returning {Body=...}
+        if httpReq then
+            local ok2, resp = pcall(httpReq, { Url = url, Method = "GET" })
+            if ok2 and type(resp) == "table" and resp.Body then return resp.Body end
+        end
+        -- 3) HttpGetAsync
+        local ok3, res3 = pcall(function() return game:HttpGetAsync(url) end)
+        if ok3 and type(res3) == "string" then return res3 end
+        return nil
+    end
+
+    -- Hidden-GUI container + protection (so the game's GUI scanners don't see us).
+    local gethuiFn = firstFn(G("gethui"), G("get_hidden_gui"))
+    function Compat.hiddenParent()
+        if gethuiFn then local ok, h = pcall(gethuiFn); if ok and h then return h end end
+        return nil
+    end
+    local protectFn = firstFn((synTbl and synTbl.protect_gui), G("protect_gui"))
+    function Compat.protect(gui)
+        if protectFn then pcall(protectFn, gui) end
+    end
+
+    -- Mouse click helpers (for the deflect). Collected once; doDeflect walks them.
+    Compat.mouse1click   = firstFn(G("mouse1click"))
+    Compat.mouse1press   = firstFn(G("mouse1press"))
+    Compat.mouse1release = firstFn(G("mouse1release"))
+
+    -- Folder creation + filesystem (multi-client sync shares a JobId via a file).
+    Compat.makefolder = firstFn(G("makefolder"), G("make_folder"))
+    Compat.writefile = firstFn(G("writefile"))
+    Compat.readfile  = firstFn(G("readfile"))
+    Compat.isfile    = firstFn(G("isfile"))
+    Compat.setclipboard = firstFn(G("setclipboard"), G("toclipboard"),
+                                  (synTbl and synTbl.write_clipboard))
+
+    -- Drawing API availability (ESP overlay).
+    local drawTbl = G("Drawing")
+    Compat.hasDrawing = type(drawTbl) == "table" and type(drawTbl.new) == "function"
+
+    -- VirtualInputManager reachable? (click fallback for the deflect)
+    local vimOk = pcall(function() return game:GetService("VirtualInputManager") end)
+
+    -- ── Capability flags: the UI only builds a feature if its capability is
+    --    present, so an executor that lacks something simply won't show it.
+    --    Re-running the hub on a different executor re-detects and rebuilds.
+    Compat.caps = {
+        Click   = (Compat.mouse1click ~= nil)
+                  or (Compat.mouse1press ~= nil and Compat.mouse1release ~= nil)
+                  or vimOk,                         -- deflect / parry / farm / curve
+        Drawing = Compat.hasDrawing,                -- Drawing-based ESP (boxes/names/tracers)
+        Http    = (synReq ~= nil) or (httpReq ~= nil) or true, -- http (Rayfield UI, targeted hop)
+        Teleport= pcall(function() return game:GetService("TeleportService") end), -- server hop
+        HiddenUI= (gethuiFn ~= nil),                -- stealth GUI container
+        FileSystem = (Compat.writefile ~= nil and Compat.readfile ~= nil), -- multi-client sync
+    }
+end
+
 --// ────────────────────────  SMALL UTILITIES  ────────────────────────
 local function safe(fn, ...)            -- pcall wrapper that returns nil on error
     local ok, a, b, c = pcall(fn, ...)
@@ -102,10 +218,6 @@ local Config = {
     NotifyOnParry      = false,
     VelocityAngle      = 16,          -- deg; "directness" cone — lower = more patient, only dead-on shots
 
-    -- Infinite Block / No Cooldown (removes OUR throttle + zeroes the client-side
-    -- deflect-cooldown gate; the server still caps how often it accepts a deflect)
-    InfBlock           = false,
-
     -- Stealth / anti-cheat (Death Ball detects "Cheating:Auto Parry" server-side
     -- by timing statistics, so we make the behaviour look human instead)
     HumanMode          = true,        -- randomize reaction timing (defeats "too consistent")
@@ -130,14 +242,15 @@ local Config = {
     ESP_TeamColor      = false,
     ESP_MaxDistance    = 1200,
 
-    -- Movement
-    WalkSpeed          = 16,
-    WalkSpeedOn        = false,
-    JumpPower          = 50,
-    JumpPowerOn        = false,
+    -- Movement (NOTE: raw WalkSpeed/JumpPower overrides were removed — the game's
+    -- MovementHandler owns speed, so a client override is detected as Exploiting
+    -- and reverted anyway. Evade Dash below is a legit-speed replacement.)
     InfiniteJump       = false,
     Spinbot            = false,
     SpinbotSpeed       = 40,          -- rad/s
+    EvadeDash          = false,       -- enable the manual dash keybind
+    EvadeDashKey       = Enum.KeyCode.Q,
+    EvadeDashStuds     = 14,          -- how far the dash step goes (at legit walk speed)
 
     -- Visuals / Camera
     FOV                = 70,
@@ -153,6 +266,52 @@ local Config = {
     SelfChamsColor     = "Cyan",
     BallSkin           = false,       -- recolor the ball locally
     BallSkinColor      = "Red",
+
+    -- Rapid Parry (fire at the server's live deflect cooldown — the true ceiling).
+    -- Always threat-gated (never machine-guns an empty round) and jittered so the
+    -- timing isn't perfectly periodic — that constant-period pattern is exactly
+    -- what the "Cheating:Auto Parry" detector keys on.
+    MaxSpam            = false,        -- (kept key name) = Rapid Parry toggle
+    MaxSpamMarginMs    = 6,            -- small base slack over the live cooldown so we never undershoot
+    MaxSpamJitterMs    = 25,           -- random extra added each shot to break the periodicity
+
+    -- Auto Farm (AFK autoplay: parry through the round, then walk to the pad to re-enter)
+    AutoFarm           = false,
+    FarmHumanize       = true,         -- add tiny human-like pauses/wander so it isn't robotic
+    FarmWalkToPad      = true,         -- when in lobby, path to the entry pad to queue
+    FarmRejoinOnDeath  = false,        -- hop to a fresh server if we die (fresh round faster)
+    PadPosition        = nil,          -- Vector3 of the entry pad ("blue thing"); auto-found or set
+
+    -- Auto Curve (aim the camera at a target when deflecting so the ball curves
+    -- toward them — the game derives the deflect direction from the camera look
+    -- vector / GetCameraLookVector, so this needs no remote)
+    AutoCurve          = false,
+    CurveMode          = "At Target",  -- "At Target" | "Direction" — aim at a player, or a fixed/random way
+    CurveTarget        = "Nearest",    -- (At Target) "Nearest" | "Lowest HP" | "Most Threatened" | "Random"
+    CurveDirection     = "Random",     -- (Direction) "Random" | "Left" | "Right" | "Up" | "Down" | "Forward" | "Back"
+    CurveSmooth        = true,         -- tween the camera (looks human) vs hard snap
+    CurveStrength      = 1.0,          -- 0..1 blend toward the aim
+
+    -- Multi-Client Sync (multi-boxing: get several of YOUR clients into the same
+    -- server to farm together). Uses the executor filesystem to share this game's
+    -- JobId between clients on the same PC; others teleport to it. You still open
+    -- each client/account yourself — a script can't launch Roblox windows.
+    MultiAutoJoin      = false,        -- periodically join the shared server if not already in it
+
+    -- Boss Farm (enter the event/boss portal and farm the boss with auto-parry)
+    BossFarm           = false,
+    BossAutoEnter      = true,         -- walk into the portal when it's open
+
+    -- Auto Dodge (sidestep incoming hazards/projectiles while still parrying —
+    -- movement and parry are independent channels, so it dodges AND blocks at once)
+    AutoDodge          = false,
+    DodgeRadius        = 26,           -- studs; react to hazards closing within this
+    DodgeBossOnly      = false,        -- only auto-dodge while in a boss fight
+
+    -- Server Hop (generic: continue the farm on AFK-kick / dead/empty server / to find a boss)
+    ServerHop          = false,
+    HopWhenEmptyBelow  = 2,            -- hop if player count drops below this (dead server)
+    HopFindBoss        = false,        -- keep hopping until a boss portal is available
 
     -- Misc
     AntiAFK            = true,
@@ -263,12 +422,12 @@ end
 local VIM = safe(function() return game:GetService("VirtualInputManager") end)
 local function doDeflect()
     -- 1) executor one-shot click (widest support, no coords, triggers UIS)
-    if type(mouse1click) == "function" then
-        if pcall(mouse1click) then return true end
+    if Compat.mouse1click then
+        if pcall(Compat.mouse1click) then return true end
     end
     -- 2) press/release pair
-    if type(mouse1press) == "function" and type(mouse1release) == "function" then
-        local ok = pcall(function() mouse1press(); mouse1release() end)
+    if Compat.mouse1press and Compat.mouse1release then
+        local ok = pcall(function() Compat.mouse1press(); Compat.mouse1release() end)
         if ok then return true end
     end
     -- 3) VirtualInputManager at screen centre (ignores GUI-over-mouse issues)
@@ -349,11 +508,96 @@ local function threatInfo(ball)
     return dist / closing     -- time to impact (s)
 end
 
+-- ── AUTO CURVE ──────────────────────────────────────────────────────
+-- Death Ball derives a deflect's direction from the player's CAMERA look vector
+-- (GetCameraLookVector / CalculateNewLookVector / ServerGetLookDirection), and the
+-- ball then seeks that heading (TargetSeekLock / CurveSeekDelay). So to "curve"
+-- the ball at an enemy we just point the camera at them at the instant we deflect
+-- — no remote, pure client aim. CurveStrength blends the aim (1 = dead-on, lower
+-- = a gentler curve).
+local function myRoot()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function enemyHRP(plr)
+    local c = plr.Character
+    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    if hrp and hum and hum.Health > 0 then return hrp, hum end
+    return nil
+end
+-- Pick who to curve the ball toward.
+local function pickCurveTarget()
+    local origin = myRoot()
+    if not origin then return nil end
+    local mode = Config.CurveTarget
+    local best, bestScore
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local hrp, hum = enemyHRP(plr)
+            if hrp then
+                local d = (hrp.Position - origin.Position).Magnitude
+                local score
+                if mode == "Lowest HP" then
+                    score = -(hum.Health)                    -- lowest health first
+                elseif mode == "Random" then
+                    score = math.random()
+                elseif mode == "Most Threatened" then
+                    -- the player the ball is currently aimed at (finish them), else nearest
+                    local ball = ParryState.ball
+                    local tgt  = ball and getBallTarget(ball)
+                    score = (tgt == plr) and 1e6 or -d
+                else -- "Nearest"
+                    score = -d
+                end
+                if not bestScore or score > bestScore then best, bestScore = hrp, score end
+            end
+        end
+    end
+    return best
+end
+-- Work out the world point to aim at for a chosen fixed/random direction.
+local function curveDirectionPoint(cam, origin)
+    local dir = Config.CurveDirection
+    if dir == "Random" then
+        local opts = { "Left", "Right", "Up", "Down", "Forward", "Back" }
+        dir = opts[math.random(1, #opts)]
+    end
+    local cf = cam.CFrame
+    local vec
+    if     dir == "Left"    then vec = -cf.RightVector
+    elseif dir == "Right"   then vec =  cf.RightVector
+    elseif dir == "Up"      then vec =  cf.UpVector
+    elseif dir == "Down"    then vec = -cf.UpVector
+    elseif dir == "Back"    then vec = -cf.LookVector
+    else                          vec =  cf.LookVector  end       -- Forward
+    return origin.Position + vec * 60
+end
+-- Aim the camera (blended by strength) so the deflect curves. Called at deflect time.
+local function applyCurveAim()
+    if not Config.AutoCurve then return end
+    local cam = Workspace.CurrentCamera
+    local origin = myRoot()
+    if not cam or not origin then return end
+    local aimPoint
+    if Config.CurveMode == "Direction" then
+        aimPoint = curveDirectionPoint(cam, origin)
+    else
+        local targetHRP = pickCurveTarget()
+        if not targetHRP then return end
+        aimPoint = targetHRP.Position
+    end
+    local want = CFrame.lookAt(cam.CFrame.Position, aimPoint)
+    local strength = math.clamp(Config.CurveStrength or 1, 0, 1)
+    pcall(function() cam.CFrame = cam.CFrame:Lerp(want, strength) end)
+end
+
 -- Auto-parry loop (Heartbeat). Human-like: one parry per approach, fired at a
 -- randomized moment before impact (never frame-perfect, never 100% consistent),
 -- with an optional deliberate miss — the behaviour Death Ball's statistical
 -- "Cheating:Auto Parry" detector looks for is exactly consistency, so we avoid it.
 local function fireDeflect()
+    applyCurveAim()               -- aim the curve the instant before we deflect
     if doDeflect() then
         ParryState.lastParry = now()
         if Config.NotifyOnParry and _G.__DBHub_Notify then
@@ -362,6 +606,18 @@ local function fireDeflect()
         return true
     end
     return false
+end
+
+-- The server's live deflect cooldown (seconds). RoundSettings replicates it onto
+-- workspace as "BallDeflectCooldown"; this IS the hard limit on how often a
+-- deflect is accepted, so spamming faster than this just wastes inputs. We read
+-- it live so a round that changes the cooldown is always respected.
+local function serverDeflectCooldown()
+    local v = Workspace:GetAttribute("BallDeflectCooldown")
+    if type(v) == "number" and v > 0 and v < 5 then return v end
+    -- Some rounds expose it as a child value or via RoundSettings; fall back
+    -- to a safe small value so Max Spam still behaves (won't exceed server rate).
+    return 0.1
 end
 
 local function startParryLoop()
@@ -373,6 +629,21 @@ local function startParryLoop()
         local minGap = 1 / math.max(1, Config.MaxParryHz)
         local t = now()
 
+        -- Rapid Parry: fire at the server's live deflect cooldown — the real
+        -- ceiling (faster is rejected). ALWAYS threat-gated: it only fires while a
+        -- ball is genuinely closing on you, never on an empty round. Each shot's
+        -- gap gets random jitter so the cadence isn't a perfectly flat period,
+        -- which is the shape the "Cheating:Auto Parry" detector looks for.
+        if Config.MaxSpam then
+            local jitter = (math.random() * (Config.MaxSpamJitterMs or 0)) / 1000
+            local gap = serverDeflectCooldown() + (Config.MaxSpamMarginMs / 1000) + jitter
+            if t - S.lastParry >= gap then
+                local ball = getBall()
+                if ball and threatInfo(ball) ~= nil then fireDeflect() end
+            end
+            return
+        end
+
         -- Spam-on-hold: while the manual key is held, tap at the capped rate.
         if Config.SpamOnHold and S.spamHolding then
             if t - S.lastParry >= minGap then fireDeflect() end
@@ -380,23 +651,6 @@ local function startParryLoop()
         end
         if not Config.AutoParry then
             S.committed, S.firedApproach, S.approachBall = false, false, nil
-            return
-        end
-
-        -- Infinite Block: as long as a ball is a live threat, deflect as fast as
-        -- the client lets us (bypass our throttle + the humanized wait). The
-        -- server still enforces its own deflect cooldown, so this is "block as
-        -- often as the game will accept", not literally every frame of free hits.
-        if Config.InfBlock then
-            local ball = getBall()
-            if ball then
-                local onlyT = Config.OnlyWhenTargeted
-                local threat = threatInfo(ball) ~= nil
-                local fireIt = threat or (not onlyT)   -- spam when any threat, or always if not target-gated
-                if fireIt and (t - S.lastParry) >= 0.03 then  -- ~33Hz sanity cap
-                    fireDeflect()
-                end
-            end
             return
         end
 
@@ -450,28 +704,18 @@ local function startParryLoop()
     end))
 end
 
--- Infinite Block helper: zero the CLIENT-side deflect-cooldown gate so the
--- client stops self-blocking our rapid deflects. RoundSettings reads these as
--- attributes off `workspace`. The server keeps its own authoritative value, so
--- this only removes the local prediction gate (honest: not a free server bypass).
-local function startNoCooldownLoop()
-    local L = Maid:loop()
-    Maid:conn(RunService.Heartbeat:Connect(function()
-        if not L.alive or not Config.InfBlock then return end
-        if now() - (ParryState.lastCd or 0) < 0.5 then return end
-        ParryState.lastCd = now()
-        pcall(function()
-            Workspace:SetAttribute("BallDeflectCooldown", 0)
-            Workspace:SetAttribute("BallDeflectBlockTime", 1)   -- wide local block window
-        end)
-    end))
-end
+-- (Removed) The old Infinite Block loop wrote BallDeflectCooldown /
+-- BallDeflectBlockTime onto workspace. Those are server-owned round settings, so
+-- overwriting them client-side is flagged as "Glitch Abuse" AND does nothing (the
+-- server re-validates every deflect). Rapid Parry replaces it: it just removes our
+-- own throttle and fires at the server's real cadence on genuine threats — no
+-- attribute tampering, nothing for the integrity check to see.
 
 --// ═══════════════════════════════  ESP  ═════════════════════════════
 -- Drawing-based overlay (boxes/names/health/distance/tracers) + Highlight chams.
 -- Everything is pooled per player and fully cleaned on Unload / player leave.
 
-local hasDrawing = type(Drawing) == "table" and type(Drawing.new) == "function"
+local hasDrawing = Compat.hasDrawing
 
 local function newDraw(class, props)
     if not hasDrawing then return nil end
@@ -722,21 +966,39 @@ local function getHum()
     return c and c:FindFirstChildOfClass("Humanoid"), c and c:FindFirstChild("HumanoidRootPart")
 end
 
-local function applyWalkJump()
-    local hum = getHum()
-    if not hum then return end
-    if Config.WalkSpeedOn then pcall(function() hum.WalkSpeed  = Config.WalkSpeed end) end
-    if Config.JumpPowerOn then
-        pcall(function() hum.UseJumpPower = true; hum.JumpPower = Config.JumpPower end)
+-- Evade Dash: a tactical sidestep that moves at the game's OWN walk speed (never
+-- faster), so the server sees ordinary movement — no speed-hack signature. It just
+-- issues a MoveTo in the direction you're holding (or, if you're still, away from
+-- the ball), covering EvadeDashStuds. This is the low-detection replacement for
+-- the old WalkSpeed/JumpPower overrides, which the game's MovementHandler both
+-- detected and reverted.
+local function evadeDash()
+    if not Config.EvadeDash then return end
+    local hum, hrp = getHum()
+    if not hum or not hrp then return end
+    -- direction: current movement input, else camera-forward, else away from ball
+    local dir = hum.MoveDirection
+    if dir.Magnitude < 0.1 then
+        local cam = Workspace.CurrentCamera
+        if cam then dir = cam.CFrame.LookVector end
     end
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.1 then
+        local ball = ParryState.ball
+        if ball then
+            local away = hrp.Position - ball.Position
+            dir = Vector3.new(away.X, 0, away.Z)
+        end
+    end
+    if dir.Magnitude < 0.1 then return end
+    pcall(function() hum:MoveTo(hrp.Position + dir.Unit * (Config.EvadeDashStuds or 14)) end)
 end
 
 local function startMovementLoops()
-    -- re-apply speed/jump each frame (cheap, beats re-apply-on-change races)
     local L = Maid:loop()
     Maid:conn(RunService.Heartbeat:Connect(function(dt)
         if not L.alive then return end
-        if Config.WalkSpeedOn or Config.JumpPowerOn then safe(applyWalkJump) end
+        -- Spinbot: pure rotation (no position change), used to juke aim. Low-risk.
         if Config.Spinbot then
             local _, hrp = getHum()
             if hrp then
@@ -746,20 +1008,47 @@ local function startMovementLoops()
             end
         end
     end))
-    -- infinite jump
+    -- infinite jump (client-initiated jump input — ordinary, not a speed override)
     Maid:conn(UserInputService.JumpRequest:Connect(function()
         if not L.alive or not Config.InfiniteJump then return end
         local hum = getHum()
         if hum then safe(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end) end
     end))
-    -- re-apply on respawn
-    Maid:conn(LocalPlayer.CharacterAdded:Connect(function()
-        task.wait(0.6); safe(applyWalkJump)
-    end))
 end
 
 --// ════════════════════════════  VISUALS  ════════════════════════════
 local savedFOV = Camera.FieldOfView
+-- Snapshot the Lighting we touch, so FullBright is fully reversible (restored on
+-- toggle-off and on Unload — no lingering world changes after the hub closes).
+local savedLighting = {
+    Brightness    = safe(function() return Lighting.Brightness end),
+    ClockTime     = safe(function() return Lighting.ClockTime end),
+    FogEnd        = safe(function() return Lighting.FogEnd end),
+    GlobalShadows = safe(function() return Lighting.GlobalShadows end),
+    Ambient       = safe(function() return Lighting.Ambient end),
+}
+-- Emitters we disabled for the FPS sweep (weak keys so destroyed ones GC freely).
+local ParticleStore = setmetatable({}, { __mode = "k" })
+local function restoreParticles()
+    for emitter in pairs(ParticleStore) do
+        if typeof(emitter) == "Instance" and emitter.Parent then
+            pcall(function() emitter.Enabled = true end)
+        end
+    end
+    ParticleStore = setmetatable({}, { __mode = "k" })
+end
+local fullBrightApplied = false
+local function restoreLighting()
+    if not fullBrightApplied then return end
+    fullBrightApplied = false
+    pcall(function()
+        if savedLighting.Brightness    ~= nil then Lighting.Brightness    = savedLighting.Brightness end
+        if savedLighting.ClockTime     ~= nil then Lighting.ClockTime     = savedLighting.ClockTime end
+        if savedLighting.FogEnd        ~= nil then Lighting.FogEnd        = savedLighting.FogEnd end
+        if savedLighting.GlobalShadows ~= nil then Lighting.GlobalShadows = savedLighting.GlobalShadows end
+        if savedLighting.Ambient       ~= nil then Lighting.Ambient       = savedLighting.Ambient end
+    end)
+end
 local function startVisualLoops()
     local L = Maid:loop()
     Maid:conn(RunService.RenderStepped:Connect(function()
@@ -770,6 +1059,7 @@ local function startVisualLoops()
     Maid:conn(RunService.Heartbeat:Connect(function()
         if not L.alive then return end
         if Config.FullBright then
+            fullBrightApplied = true
             pcall(function()
                 Lighting.Brightness   = 2
                 Lighting.ClockTime    = 14
@@ -777,19 +1067,28 @@ local function startVisualLoops()
                 Lighting.GlobalShadows= false
                 Lighting.Ambient      = Color3.fromRGB(180,180,180)
             end)
+        elseif fullBrightApplied then
+            restoreLighting()
         end
     end))
     -- Remove others' particle spam for FPS (never touches our own character).
     -- Throttled to ~3x/sec so we don't walk every workspace descendant per frame.
+    -- We remember every emitter we disabled so Unload / toggle-off re-enables them
+    -- (no permanent change to the game world).
     local lastSweep = 0
     Maid:conn(RunService.Heartbeat:Connect(function()
-        if not L.alive or not Config.RemoveParticles then return end
+        if not L.alive then return end
+        if not Config.RemoveParticles then
+            if next(ParticleStore) then restoreParticles() end
+            return
+        end
         if now() - lastSweep < 0.33 then return end
         lastSweep = now()
         local myChar = LocalPlayer.Character
         for _, d in ipairs(Workspace:GetDescendants()) do
             if (d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Smoke") or d:IsA("Fire")) then
                 if not (myChar and d:IsDescendantOf(myChar)) then
+                    if d.Enabled and ParticleStore[d] == nil then ParticleStore[d] = true end
                     pcall(function() d.Enabled = false end)
                 end
             end
@@ -914,6 +1213,350 @@ local function startCosmeticsLoop()
     end))
 end
 
+--// ════════════════════════  AUTO FARM / BOSS / HOP  ═════════════════
+-- AFK autoplay. The farm never fires a protected remote: it moves the character
+-- (Humanoid:MoveTo / PathfindingService) and parries through the real input path,
+-- exactly like the manual auto-parry. "Play like a human" = small randomised
+-- pauses + a little wander so movement isn't a dead-straight robot line.
+local TeleportService   = safe(function() return game:GetService("TeleportService") end)
+local PathfindingService= safe(function() return game:GetService("PathfindingService") end)
+
+local Farm = {
+    lastHop      = 0,       -- os.time() of the last teleport attempt (rate-limit)
+    lastStep     = 0,       -- throttle the farm tick
+    lastWander   = 0,
+    walking      = false,
+    padCache     = nil,     -- cached pad part
+    padCacheAt   = 0,
+}
+
+-- Are we alive and controllable?
+local function amAlive()
+    local hum, hrp = getHum()
+    return hum and hrp and hum.Health > 0, hum, hrp
+end
+
+-- "In a round" is observable without hooking the game: a live ball exists and we
+-- can act. During intermission/lobby there is no active ball to deflect.
+local function inRound()
+    return getBall() ~= nil and (amAlive())
+end
+
+-- Find the entry pad (the "blue thing") or the boss portal. We match by name and
+-- prefer a bluish part, and cache the result for a few seconds (workspace scans
+-- are not free). A user-set PadPosition always wins.
+local PAD_WORDS    = { "pad","play","join","queue","enter","start","lobby","spawn","teleport","portal" }
+local PORTAL_WORDS = { "portal","event","boss","beam" }
+local function partMatches(part, words)
+    local n = string.lower(part.Name)
+    for _, w in ipairs(words) do if string.find(n, w, 1, true) then return true end end
+    return false
+end
+local function isBluish(part)
+    local ok, c = pcall(function() return part.Color end)
+    if not ok or not c then return false end
+    return c.B > 0.45 and c.B >= c.R and c.B >= c.G - 0.1
+end
+-- Cached workspace scan (TTL ~1.5s) so calling it every farm tick is cheap.
+local scanCache = {}
+local function scanFor(words, preferBlue)
+    local key = tostring(words)
+    local c = scanCache[key]
+    if c and c.part and c.part.Parent and (now() - c.at) < 1.5 then return c.part end
+    local _, _, hrp = false, nil, select(3, amAlive())
+    local myPos = hrp and hrp.Position
+    local best, bestScore
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("BasePart") and partMatches(d, words) then
+            local score = 0
+            if preferBlue and isBluish(d) then score = score + 100 end
+            if myPos then score = score - (d.Position - myPos).Magnitude / 100 end
+            if not bestScore or score > bestScore then best, bestScore = d, score end
+        end
+    end
+    scanCache[key] = { part = best, at = now() }
+    return best
+end
+local function findPad()
+    if typeof(Config.PadPosition) == "Vector3" then return nil, Config.PadPosition end
+    if Farm.padCache and Farm.padCache.Parent then return Farm.padCache, Farm.padCache.Position end
+    if now() - Farm.padCacheAt > 3 then
+        Farm.padCacheAt = now()
+        Farm.padCache = scanFor(PAD_WORDS, true)
+    end
+    if Farm.padCache then return Farm.padCache, Farm.padCache.Position end
+    return nil, nil
+end
+
+-- Walk toward a world position. Tries real pathfinding; falls back to a straight
+-- MoveTo. Humanised with a small random target offset so it isn't a perfect line.
+local function walkTo(pos, humanize)
+    local alive, hum, hrp = amAlive()
+    if not alive or not pos then return false end
+    if humanize then
+        pos = pos + Vector3.new((math.random()-0.5)*3, 0, (math.random()-0.5)*3)
+    end
+    local waypoints
+    if PathfindingService then
+        local path = safe(function() return PathfindingService:CreatePath({
+            AgentRadius = 2, AgentHeight = 5, AgentCanJump = true }) end)
+        if path then
+            local ok = pcall(function() path:ComputeAsync(hrp.Position, pos) end)
+            if ok and path.Status == Enum.PathStatus.Success then
+                waypoints = path:GetWaypoints()
+            end
+        end
+    end
+    if waypoints and #waypoints > 1 then
+        for i = 2, math.min(#waypoints, 6) do           -- a few steps per walk; loop re-paths
+            local wp = waypoints[i]
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+            end
+            pcall(function() hum:MoveTo(wp.Position) end)
+            local reached = hum.MoveToFinished:Wait()
+            if not reached then break end
+            if not (Config.AutoFarm or Config.BossFarm) then break end
+        end
+    else
+        pcall(function() hum:MoveTo(pos) end)
+    end
+    return true
+end
+
+-- Non-yielding wrapper: the farm loop runs inside Heartbeat, which must never
+-- block, so the actual walking (which yields on ComputeAsync / MoveToFinished)
+-- happens in a guarded background thread. One walk at a time.
+local function beginWalk(pos, humanize)
+    if Farm.walking then return end
+    Farm.walking = true
+    local th
+    th = task.spawn(function()
+        safe(function() walkTo(pos, humanize) end)
+        Farm.walking = false
+    end)
+    Maid:thread(th)
+end
+
+-- Generic server hop: move to a DIFFERENT public server of this same game so the
+-- farm keeps going (dead/empty server, or hunting a boss). Best-effort — tries a
+-- specific instance from the public list, then a plain re-teleport. Not a staff
+-- evader: it never inspects who is in the server.
+local function hopServer()
+    if not TeleportService then return end
+    if os.time() - Farm.lastHop < 12 then return end     -- never spam teleports
+    Farm.lastHop = os.time()
+    if _G.__DBHub_Notify then _G.__DBHub_Notify("Server Hop", "Finding a fresh server…", 2) end
+    local placeId = game.PlaceId
+    local hopped = false
+    -- 1) pick a specific instance from the public server list
+    pcall(function()
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(placeId)
+        local raw = Compat.httpGet(url)
+        local HttpService = game:GetService("HttpService")
+        local data = raw and HttpService:JSONDecode(raw)
+        if data and data.data then
+            for _, s in ipairs(data.data) do
+                if s.playing and s.maxPlayers and s.playing < s.maxPlayers and s.id ~= game.JobId then
+                    TeleportService:TeleportToPlaceInstance(placeId, s.id, LocalPlayer)
+                    hopped = true
+                    break
+                end
+            end
+        end
+    end)
+    -- 2) fallback: plain teleport (Roblox matchmakes us into some server)
+    if not hopped then
+        pcall(function() TeleportService:Teleport(placeId, LocalPlayer) end)
+    end
+end
+
+-- ── MULTI-CLIENT SYNC (multi-boxing) ────────────────────────────────
+-- Gets several of YOUR OWN clients onto the same server. One client "shares" the
+-- server it's in by writing this game's JobId to a file in the executor's
+-- workspace folder; the other clients read it and TeleportToPlaceInstance in.
+-- Cross-instance coordination is file-based because that's all a client script
+-- has — it cannot launch Roblox windows, so you still open each account yourself.
+-- Flat filename (no subfolder) so it works even on executors without makefolder.
+local MULTI_FILE = ("DeathBallHub_share_%d.txt"):format(game.PlaceId)
+local Multi = { lastJoin = 0, lastSeen = nil }
+
+-- Host: publish the server I'm in so other clients can follow me here.
+local function shareServer()
+    if not Compat.writefile then return false, "This executor has no writefile." end
+    local ok = pcall(function() Compat.writefile(MULTI_FILE, game.JobId) end)
+    if ok and Compat.setclipboard then pcall(Compat.setclipboard, game.JobId) end
+    if ok and _G.__DBHub_Notify then _G.__DBHub_Notify("Multi-Client", "Shared this server. Other clients can Join.", 4) end
+    return ok
+end
+
+-- Follower: read the shared JobId and teleport into that exact server instance.
+local function joinSharedServer()
+    if not TeleportService then return false end
+    if not (Compat.readfile and Compat.isfile) then
+        if _G.__DBHub_Notify then _G.__DBHub_Notify("Multi-Client", "This executor can't read the share file.", 4) end
+        return false
+    end
+    if os.time() - Multi.lastJoin < 12 then return false end     -- don't spam teleports
+    local jobId
+    pcall(function() if Compat.isfile(MULTI_FILE) then jobId = Compat.readfile(MULTI_FILE) end end)
+    if type(jobId) ~= "string" or #jobId < 10 then return false end
+    jobId = jobId:gsub("%s+", "")
+    if jobId == game.JobId then return false end                 -- already here
+    Multi.lastJoin = os.time()
+    if _G.__DBHub_Notify then _G.__DBHub_Notify("Multi-Client", "Joining shared server…", 3) end
+    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, LocalPlayer) end)
+    return true
+end
+
+-- Auto-join watchdog: if enabled and a different shared server is published, hop
+-- the follower clients onto it. Checked slowly.
+local function startMultiJoinLoop()
+    local L = Maid:loop()
+    local lastCheck = 0
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.MultiAutoJoin then return end
+        if not (Compat.readfile and Compat.isfile) then return end
+        if now() - lastCheck < 6 then return end
+        lastCheck = now()
+        local jobId
+        pcall(function() if Compat.isfile(MULTI_FILE) then jobId = Compat.readfile(MULTI_FILE) end end)
+        if type(jobId) == "string" then
+            jobId = jobId:gsub("%s+", "")
+            if #jobId >= 10 and jobId ~= game.JobId and jobId ~= Multi.lastSeen then
+                Multi.lastSeen = jobId
+                joinSharedServer()
+            end
+        end
+    end))
+end
+
+-- The farm itself: self-contained parrying + state machine. Runs at ~6 Hz.
+local function startFarmLoop()
+    local L = Maid:loop()
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive then return end
+        if not (Config.AutoFarm or Config.BossFarm) then Farm.walking = false return end
+        if now() - Farm.lastStep < 0.16 then return end
+        Farm.lastStep = now()
+
+        -- 1) Always parry incoming threats through the real input path, at the
+        --    server's live cooldown — this is what actually "plays" the match.
+        local ball = getBall()
+        if ball and threatInfo(ball) ~= nil then
+            local gap = serverDeflectCooldown() + 0.004
+            if now() - ParryState.lastParry >= gap then fireDeflect() end
+        end
+
+        local alive, hum, hrp = amAlive()
+
+        -- 2) Dead? Optionally hop to a fresh server to get into a new round fast.
+        if not alive then
+            if Config.FarmRejoinOnDeath and Config.ServerHop then hopServer() end
+            return
+        end
+
+        -- 3) Boss farm takes priority: if a portal is open, walk into it.
+        if Config.BossFarm and Config.BossAutoEnter then
+            local portal = scanFor(PORTAL_WORDS, false)
+            if portal and not inRound() then
+                beginWalk(portal.Position, Config.FarmHumanize)
+                return
+            end
+        end
+
+        -- 4) Between rounds (no active ball): walk to the entry pad to re-queue.
+        if Config.AutoFarm and Config.FarmWalkToPad and not inRound() then
+            local _, padPos = findPad()
+            if padPos then
+                beginWalk(padPos, Config.FarmHumanize)
+            end
+            return
+        end
+
+        -- 5) In a round: small human-like wander between parries so we aren't a
+        --    statue. Light and infrequent — never interferes with a parry.
+        if Config.AutoFarm and Config.FarmHumanize and inRound() and hrp then
+            if now() - Farm.lastWander > 2.5 + math.random() * 2 then
+                Farm.lastWander = now()
+                local off = Vector3.new((math.random()-0.5)*14, 0, (math.random()-0.5)*14)
+                pcall(function() hum:MoveTo(hrp.Position + off) end)
+            end
+        end
+    end))
+end
+
+-- Server-hop watchdog (generic): hop when the server is effectively dead, or when
+-- hunting a boss and none is available here. Checked slowly (every ~8s).
+local function startServerHopLoop()
+    local L = Maid:loop()
+    local lastCheck = 0
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.ServerHop then return end
+        if now() - lastCheck < 8 then return end
+        lastCheck = now()
+        local count = #Players:GetPlayers()
+        if count < math.max(1, Config.HopWhenEmptyBelow) then hopServer() return end
+        if Config.HopFindBoss then
+            local portal = scanFor(PORTAL_WORDS, false)
+            if not portal and not inRound() then hopServer() end
+        end
+    end))
+end
+
+-- ── AUTO DODGE ──────────────────────────────────────────────────────
+-- Sidesteps incoming hazards (boss projectiles / sweeping parts) while the parry
+-- loop keeps blocking — movement and the deflect click are independent channels,
+-- so it dodges AND blocks at the same time. Heuristic + cheap: it only reacts to
+-- FAST parts closing on you within DodgeRadius, never the ball or a player.
+local function isHazard(part, myPos, ballPart)
+    if part == ballPart then return false end
+    if Players:GetPlayerFromCharacter(part.Parent) then return false end           -- a player's part
+    if LocalPlayer.Character and part:IsDescendantOf(LocalPlayer.Character) then return false end
+    local vel = safe(function() return part.AssemblyLinearVelocity end) or Vector3.zero
+    if vel.Magnitude < 30 then return false end                                     -- must be fast
+    local to = myPos - part.Position
+    local d  = to.Magnitude
+    if d > Config.DodgeRadius then return false end
+    if vel.Unit:Dot(to.Unit) <= 0.35 then return false end                          -- must be closing on me
+    return true, d, vel
+end
+
+local function startDodgeLoop()
+    local L = Maid:loop()
+    local lastScan = 0
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.AutoDodge then return end
+        if Config.DodgeBossOnly and not (Config.BossFarm and inRound()) then return end
+        if now() - lastScan < 0.08 then return end          -- ~12 Hz
+        lastScan = now()
+        local hum, hrp = getHum()
+        if not hrp or not hum or hum.Health <= 0 then return end
+        local myPos = hrp.Position
+        local ballPart = ParryState.ball
+        -- find the most imminent hazard (closest closing part)
+        local worst, worstD, worstVel
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local haz, dist, vel = isHazard(d, myPos, ballPart)
+                if haz and (not worstD or dist < worstD) then
+                    worst, worstD, worstVel = d, dist, vel
+                end
+            end
+        end
+        if worst then
+            -- step perpendicular to the hazard's travel (horizontal), away from it
+            local flatVel = Vector3.new(worstVel.X, 0, worstVel.Z)
+            if flatVel.Magnitude < 0.1 then return end
+            local perp = Vector3.new(-flatVel.Z, 0, flatVel.X).Unit
+            -- choose the side that moves us further from the hazard's path
+            local side = ((myPos - worst.Position):Dot(perp) >= 0) and 1 or -1
+            local goal = myPos + perp * side * 10
+            pcall(function() hum:MoveTo(goal) end)
+        end
+    end))
+end
+
 --// ══════════════════════════════  UNLOAD  ═══════════════════════════
 local WindowRef           -- forward decl so Unload can close it
 local function Unload()
@@ -924,10 +1567,10 @@ local function Unload()
     ESP.players = {}
     -- restore the world we touched
     pcall(function() Camera.FieldOfView = savedFOV end)
+    restoreLighting()
+    restoreParticles()
     local ball = ParryState.ball
     if ball and ballOrigColor then pcall(function() ball.Color = ballOrigColor end) end
-    local hum = getHum()
-    if hum then pcall(function() hum.WalkSpeed = 16; hum.JumpPower = 50 end) end
     if ballHL then safe(function() ballHL:Destroy() end) end
     if WindowRef then
         safe(function() WindowRef:Unload() end)
@@ -950,13 +1593,10 @@ local function makeKillButton()
     -- Hide from the game's GUI scanners: prefer the executor hidden container,
     -- and protect it from CoreGui enumeration where the executor supports it.
     pcall(function()
-        gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+        gui.Parent = Compat.hiddenParent() or game:GetService("CoreGui")
     end)
     if not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
-    pcall(function()
-        local protect = (syn and syn.protect_gui) or protect_gui
-        if protect then protect(gui) end
-    end)
+    Compat.protect(gui)
     _G.__DBHub_KillGui = gui
 
     local btn = Instance.new("TextButton")
@@ -975,7 +1615,9 @@ end
 
 --// ═══════════════════════════  RAYFIELD GEN 2  ══════════════════════
 local okUI, Rayfield = pcall(function()
-    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+    local src = Compat.httpGet("https://sirius.menu/gen2")
+    if not src then error("no http") end
+    return loadstring(src)()
 end)
 
 local function runHeadless(reason)
@@ -983,7 +1625,7 @@ local function runHeadless(reason)
     if getgenv then getgenv().DeathBallHub_Config = Config end
     makeKillButton()
     startParryLoop(); startESPLoop(); startMovementLoops(); startVisualLoops(); startAntiAFK()
-    startNoCooldownLoop(); startCosmeticsLoop()
+    startCosmeticsLoop(); startFarmLoop(); startServerHopLoop(); startDodgeLoop(); startMultiJoinLoop()
     if getgenv then
         local g = getgenv(); g.DeathBallHub_Loaded = true; g.DeathBallHub_Unload = Unload
     end
@@ -1083,14 +1725,48 @@ Slider(Combat, { name = "Directness Cone",
     range = { 4, 60 }, increment = 1, value = 16, suffix = "°",
     callback = function(v) Config.VelocityAngle = v end })
 
-Section(Combat, "Infinite Block / No Cooldown")
-Text(Combat, { name = "Heads up",
-    title = "Heads up",
-    body  = "Removes OUR rate limit and zeroes the client-side deflect-cooldown attributes so you can block back-to-back. The SERVER still decides whether each deflect counts, so spamming won't make you invincible — it just means we never sit out a cooldown. Leave Human Mode ON with this; a perfectly-timed block every single time is the #1 auto-parry tell.",
-    content = "Removes our rate limit + zeroes the client-side deflect cooldown. Server still validates each deflect. Keep Human Mode on." })
-Toggle(Combat, { name = "Infinite Block (No Cooldown)",
-    description = "Block as fast as the game allows (removes our throttle + client cooldown gate)",
-    value = false, callback = function(v) Config.InfBlock = v end })
+Section(Combat, "Rapid Parry")
+Text(Combat, { name = "Rapid Parry",
+    title = "Rapid Parry",
+    body  = "Blocks at the server's live deflect cooldown — the true ceiling (faster is rejected). It ALWAYS waits for a genuine incoming ball and jitters each shot's timing, so it never machine-guns an empty round and never shows the flat, perfectly-periodic pattern the 'Auto Parry' detector keys on. This replaces the old Infinite Block, which wrote server-owned cooldown attributes (flagged as Glitch Abuse) and didn't actually work.",
+    content = "Blocks at the server's real cadence, only on genuine threats, with jitter. Replaces the removed Infinite Block / attribute writes." })
+Toggle(Combat, { name = "Rapid Parry",
+    description = "Block at the server's real cadence on genuine threats (no attribute tampering)",
+    value = false, callback = function(v) Config.MaxSpam = v end })
+Slider(Combat, { name = "Rapid Jitter", description = "Random timing spread so it isn't perfectly periodic",
+    range = { 0, 80 }, increment = 5, value = 25, suffix = "ms",
+    callback = function(v) Config.MaxSpamJitterMs = v end })
+
+Section(Combat, "Auto Curve")
+Text(Combat, { name = "Auto Curve",
+    title = "Auto Curve",
+    body  = "Death Ball reads your CAMERA look direction to decide where a deflect sends the ball, then the ball seeks that heading. Auto Curve points your camera at a chosen enemy the instant you deflect, so the ball curves at them — no remote, pure aim. Strength 1 = dead-on; lower = a softer curve so it looks less robotic.",
+    content = "Aims your camera at a target when you deflect so the ball curves at them (the game uses camera look direction)." })
+Toggle(Combat, { name = "Auto Curve", description = "Curve/aim your deflect",
+    value = false, callback = function(v) Config.AutoCurve = v end })
+Dropdown(Combat, { name = "Curve Mode",
+    description = "At Target = aim at a player · Direction = curve a fixed/random way",
+    options = { "At Target", "Direction" }, value = "At Target",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.CurveMode = v end
+    end })
+Dropdown(Combat, { name = "Curve Target", description = "(At Target mode) who to send the ball to",
+    options = { "Nearest", "Lowest HP", "Most Threatened", "Random" }, value = "Nearest",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.CurveTarget = v end
+    end })
+Dropdown(Combat, { name = "Curve Direction", description = "(Direction mode) which way to curve — Random varies each hit",
+    options = { "Random", "Left", "Right", "Up", "Down", "Forward", "Back" }, value = "Random",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.CurveDirection = v end
+    end })
+Slider(Combat, { name = "Curve Strength", range = { 10, 100 }, increment = 5, value = 100, suffix = "%",
+    callback = function(v) Config.CurveStrength = v / 100 end })
+Toggle(Combat, { name = "Smooth Curve", description = "Blend the aim instead of a hard snap",
+    value = true, callback = function(v) Config.CurveSmooth = v end })
 
 Section(Combat, "Stealth (Anti-Cheat)")
 Text(Combat, { name = "How detection works",
@@ -1129,17 +1805,21 @@ Toggle(EspTab, { name = "Ball Chams", description = "Solid see-through fill on t
     value = false, callback = function(v) Config.BallChams = v end })
 
 Section(EspTab, "Players")
-if not hasDrawing then
-    Text(EspTab, { name = "Note", title = "Note",
-        body = "No Drawing API on this executor — only Highlight-based ESP works (Boxes/Names/Tracers off).",
-        content = "No Drawing API on this executor — only Highlight-based ESP works." })
-end
 Toggle(EspTab, { name = "Player ESP", value = false, callback = function(v) Config.PlayerESP = v end })
-Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
-Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
-Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
-Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
-Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
+-- Boxes / Names / Health / Distance / Tracers need the Drawing API. On an executor
+-- without it these controls are REMOVED (not just disabled) — Highlight-based chams
+-- below still work. Re-run on a Drawing-capable executor and they reappear.
+if hasDrawing then
+    Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
+    Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
+    Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
+    Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
+    Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
+else
+    Text(EspTab, { name = "Drawing not supported", title = "Drawing not supported",
+        body = ("%s has no Drawing API, so Boxes/Names/Health/Distance/Tracers are hidden. Highlight chams, Glow Ball Target and team color still work."):format(Compat.name),
+        content = "No Drawing API on this executor — overlay ESP hidden; Highlight chams still work." })
+end
 Toggle(EspTab, { name = "Highlight (Chams)", value = false, callback = function(v) Config.ESP_Highlight = v end })
 Toggle(EspTab, { name = "Glow Ball Target", description = "Red-glow whoever the ball is chasing",
     value = false, callback = function(v) Config.ESP_TargetGlow = v end })
@@ -1149,22 +1829,24 @@ Slider(EspTab, { name = "Max Distance", range = { 100, 3000 }, increment = 50, v
 
 -- ── MOVEMENT TAB ────────────────────────────────────────────────────
 local Move = Tab("Movement", 11419719842)
-Section(Move, "Speed / Jump")
-Toggle(Move, { name = "WalkSpeed", value = false, callback = function(v)
-    Config.WalkSpeedOn = v
-    if not v then local h = getHum() if h then pcall(function() h.WalkSpeed = 16 end) end end
-end })
-Slider(Move, { name = "WalkSpeed Value", range = { 16, 120 }, increment = 1, value = 16,
-    callback = function(v) Config.WalkSpeed = v end })
-Toggle(Move, { name = "JumpPower", value = false, callback = function(v)
-    Config.JumpPowerOn = v
-    if not v then local h = getHum() if h then pcall(function() h.JumpPower = 50 end) end end
-end })
-Slider(Move, { name = "JumpPower Value", range = { 50, 300 }, increment = 1, value = 50,
-    callback = function(v) Config.JumpPower = v end })
+Section(Move, "Evade Dash")
+Text(Move, { name = "Why no WalkSpeed",
+    title = "Why no WalkSpeed / JumpPower",
+    body  = "Raw WalkSpeed/JumpPower were REMOVED: the game's MovementHandler owns your speed, so overriding Humanoid.WalkSpeed is detected as Exploiting and reverted next frame anyway. Evade Dash is the safe replacement — it moves you a short distance at the game's OWN walk speed (never faster), so the server just sees normal movement. Tap the key to dash in the direction you're holding (or away from the ball if you're still).",
+    content = "WalkSpeed/JumpPower removed (MovementHandler detects + reverts them). Evade Dash moves at legit speed, so no speed-hack signature." })
+Toggle(Move, { name = "Evade Dash", description = "Enable the dash keybind (legit-speed sidestep)",
+    value = false, callback = function(v) Config.EvadeDash = v end })
+Dropdown(Move, { name = "Dash Key", options = KEY_CHOICES, value = "Q",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        local kc = v and Enum.KeyCode[v]
+        if kc then Config.EvadeDashKey = kc end
+    end })
+Slider(Move, { name = "Dash Distance", range = { 6, 30 }, increment = 1, value = 14, suffix = " studs",
+    callback = function(v) Config.EvadeDashStuds = v end })
 Toggle(Move, { name = "Infinite Jump", value = false, callback = function(v) Config.InfiniteJump = v end })
-Section(Move, "Dodge")
-Toggle(Move, { name = "Spinbot", description = "Spin your character to dodge/juke",
+Section(Move, "Juke")
+Toggle(Move, { name = "Spinbot", description = "Spin your character in place to throw off aim (rotation only)",
     value = false, callback = function(v) Config.Spinbot = v end })
 Slider(Move, { name = "Spin Speed", range = { 5, 120 }, increment = 1, value = 40,
     callback = function(v) Config.SpinbotSpeed = v end })
@@ -1182,6 +1864,90 @@ Section(Vis, "World")
 Toggle(Vis, { name = "Full Bright", value = false, callback = function(v) Config.FullBright = v end })
 Toggle(Vis, { name = "Remove Particles (FPS)", description = "Disable others' hit particles",
     value = false, callback = function(v) Config.RemoveParticles = v end })
+
+-- ── FARM TAB ────────────────────────────────────────────────────────
+local FarmTab = Tab("Farm", 7733955511)
+Text(FarmTab, { name = "How the farm works",
+    title = "How the farm works",
+    body  = "AFK autoplay. It parries incoming balls through the real input path (same as auto-parry), and between rounds it walks to the entry pad to re-queue. Movement uses Humanoid:MoveTo / pathfinding — no teleport-to-win, no protected remotes. Humanize adds small pauses and wander so it doesn't look like a frozen bot. If the pad isn't auto-found, stand on it and press \"Set Pad = My Position\".",
+    content = "AFK autoplay: parries the round, then walks to the pad to re-queue. Real movement + real input only." })
+
+Section(FarmTab, "Auto Farm")
+Toggle(FarmTab, { name = "Auto Farm", description = "Play matches automatically while AFK",
+    value = false, callback = function(v) Config.AutoFarm = v end })
+Toggle(FarmTab, { name = "Walk To Pad Between Rounds",
+    description = "Path to the entry pad (the blue thing) to re-queue",
+    value = true, callback = function(v) Config.FarmWalkToPad = v end })
+Toggle(FarmTab, { name = "Humanize", description = "Small pauses + wander so it isn't a robotic statue",
+    value = true, callback = function(v) Config.FarmHumanize = v end })
+Button(FarmTab, { name = "Set Pad = My Position",
+    description = "Stand on the entry pad, then press this to lock it in",
+    callback = function()
+        local _, hrp = getHum()
+        if hrp then
+            Config.PadPosition = hrp.Position
+            if _G.__DBHub_Notify then _G.__DBHub_Notify("Farm", "Pad set to your position.", 3) end
+        end
+    end })
+Button(FarmTab, { name = "Clear Pad (auto-detect)",
+    callback = function()
+        Config.PadPosition = nil
+        if _G.__DBHub_Notify then _G.__DBHub_Notify("Farm", "Pad cleared — auto-detecting.", 3) end
+    end })
+
+Section(FarmTab, "Boss Farm")
+Text(FarmTab, { name = "Boss info",
+    title = "Boss info",
+    body  = "Death Ball has a boss/event mode (CursedSpirit, Ryuk, TheStatue, VillainMech, WitchSisters…) entered through a portal — \"follow the red beam to the portal\". With Boss Farm on, when a portal is open the farm walks into it and parries the boss. Bosses only appear during events / when the portal is open; use Server Hop → Find Boss to search servers for an open one.",
+    content = "Enters the boss portal when open and parries the boss. Bosses need an open portal (events)." })
+Toggle(FarmTab, { name = "Boss Farm", description = "Enter the boss portal and farm the boss",
+    value = false, callback = function(v) Config.BossFarm = v end })
+Toggle(FarmTab, { name = "Auto-Enter Portal", value = true,
+    callback = function(v) Config.BossAutoEnter = v end })
+
+Section(FarmTab, "Auto Dodge")
+Text(FarmTab, { name = "Auto Dodge",
+    title = "Auto Dodge",
+    body  = "Sidesteps incoming hazards — boss projectiles and sweeping parts — by moving your character out of their path. It runs on the movement channel while the parry runs on the input channel, so you DODGE and BLOCK at the same time. It only reacts to fast parts actually closing on you (never the ball or another player).",
+    content = "Sidesteps fast incoming hazards while the parry keeps blocking — dodge + block at once." })
+Toggle(FarmTab, { name = "Auto Dodge", description = "Dodge incoming boss hazards automatically",
+    value = false, callback = function(v) Config.AutoDodge = v end })
+Toggle(FarmTab, { name = "Dodge In Boss Only", description = "Only auto-dodge during a boss fight",
+    value = false, callback = function(v) Config.DodgeBossOnly = v end })
+Slider(FarmTab, { name = "Dodge Radius", range = { 10, 60 }, increment = 2, value = 26, suffix = " studs",
+    callback = function(v) Config.DodgeRadius = v end })
+
+Section(FarmTab, "Server Hop")
+Text(FarmTab, { name = "Server hop note",
+    title = "Server hop note",
+    body  = "Hops you to a fresh server of the same game so the farm keeps going — when the server is dead/empty, when you die (if enabled), or to hunt an open boss portal. It never checks WHO is in a server; it only looks at player count and whether a boss is available.",
+    content = "Hops to a fresh server to keep farming (dead server / on death / to find a boss). Doesn't inspect who's present." })
+Toggle(FarmTab, { name = "Server Hop", description = "Allow the farm to change servers",
+    value = false, callback = function(v) Config.ServerHop = v end })
+Toggle(FarmTab, { name = "Hop On Death", description = "Jump to a fresh server when you die (needs Server Hop)",
+    value = false, callback = function(v) Config.FarmRejoinOnDeath = v end })
+Toggle(FarmTab, { name = "Hop To Find Boss", description = "Keep hopping until a boss portal is open (needs Server Hop)",
+    value = false, callback = function(v) Config.HopFindBoss = v end })
+Slider(FarmTab, { name = "Hop If Players Below", range = { 1, 12 }, increment = 1, value = 2, suffix = " players",
+    callback = function(v) Config.HopWhenEmptyBelow = v end })
+Button(FarmTab, { name = "Hop Now", callback = function() pcall(hopServer) end })
+
+Section(FarmTab, "Multi-Client (Multi-Box)")
+if Compat.caps.FileSystem then
+    Text(FarmTab, { name = "Multi-client",
+        title = "Multi-client",
+        body  = "Farm with several of YOUR clients in one server. On the client that's already in a good server, press \"Share This Server\". On each other client (open the other accounts yourself — a script can't launch Roblox), press \"Join Shared Server\", or turn on Auto-Join so they follow automatically. Clients coordinate through a shared file, so they must be on the same PC / same executor folder.",
+        content = "Share one client's server, then Join (or Auto-Join) from your other clients so they all farm together." })
+    Button(FarmTab, { name = "Share This Server", callback = function() pcall(shareServer) end })
+    Button(FarmTab, { name = "Join Shared Server", callback = function() pcall(joinSharedServer) end })
+    Toggle(FarmTab, { name = "Auto-Join Shared", description = "Follow the shared server automatically when it changes",
+        value = false, callback = function(v) Config.MultiAutoJoin = v end })
+else
+    Text(FarmTab, { name = "Multi-client unavailable",
+        title = "Multi-client unavailable",
+        body  = ("%s doesn't expose writefile/readfile, so multi-client sync is hidden. Run the hub on an executor with filesystem support to use it."):format(Compat.name),
+        content = "No filesystem API on this executor — multi-client sync hidden." })
+end
 
 -- ── SKINS TAB ───────────────────────────────────────────────────────
 local Skins = Tab("Skins", 10723379683)
@@ -1231,6 +1997,16 @@ Button(Set, { name = "Rejoin Server", callback = function()
     safe(function() game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer) end)
 end })
 Button(Set, { name = "Unload Hub", callback = function() pcall(Unload) end })
+Section(Set, "Compatibility")
+do
+    local c = Compat.caps
+    local function yn(b) return b and "yes" or "no" end
+    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nFeatures your executor can't support are hidden from these tabs; re-run on another executor to pick up the rest.")
+        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem))
+    Text(Set, { name = "Detected capabilities", title = "Detected capabilities",
+        body = summary, content = summary })
+end
+
 Section(Set, "About")
 Text(Set, { name = "Death Ball Hub",
     title = "Death Ball Hub",
@@ -1258,6 +2034,10 @@ Maid:conn(UserInputService.InputBegan:Connect(function(input, gp)
     if input.KeyCode == Config.ManualParryKey and not Config.SpamOnHold then
         doDeflect()
     end
+    -- Evade Dash
+    if Config.EvadeDash and input.KeyCode == Config.EvadeDashKey then
+        evadeDash()
+    end
 end))
 Maid:conn(UserInputService.InputEnded:Connect(function(input)
     if input.KeyCode == Config.ManualParryKey then ParryState.spamHolding = false end
@@ -1270,8 +2050,11 @@ startESPLoop()
 startMovementLoops()
 startVisualLoops()
 startAntiAFK()
-startNoCooldownLoop()
 startCosmeticsLoop()
+startFarmLoop()
+startServerHopLoop()
+startDodgeLoop()
+startMultiJoinLoop()
 
 if getgenv then
     local g = getgenv()
