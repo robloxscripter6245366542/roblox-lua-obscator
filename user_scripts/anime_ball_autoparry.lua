@@ -338,7 +338,8 @@ local currentPingComp = 0         -- last computed extra studs of detection rang
 local currentAutoMult = 1.0       -- last effective multiplier chosen by Auto mode
 local currentTimeToImpact = math.huge
 local currentRequiredLead = 0
-local PING_SMOOTHING = 0.1        -- 0-1; how fast smoothedPing chases the raw ping (low = smoother)
+local PING_SMOOTHING = 0.1        -- 0-1; how fast smoothedPing eases a ping FALL (low = smoother, no twitch)
+local PING_RISE      = 0.5        -- 0-1; how fast smoothedPing chases a ping RISE (high = cover a lag spike within a few frames)
 
 -- Client-side frame-lag compensation. Ping comp covers NETWORK latency, but a
 -- laggy client (frame stutter / low FPS) is a SEPARATE problem: if your frames
@@ -1896,10 +1897,21 @@ local function getPingLeadTime()
     -- reading jitters frame-to-frame; feeding it straight into the lead time
     -- makes the parry window twitch, which is felt as stutter. Chasing a
     -- smoothed value means the compensation eases up/down gradually instead.
+    -- ASYMMETRIC: chase a RISE fast, ease a FALL slowly. When ping spikes
+    -- (e.g. 60 -> 200 ms) a symmetric 0.1 EMA took ~19 frames (~317 ms) to
+    -- catch up, and for that third of a second the lead is computed from a
+    -- stale-LOW ping - so every block fires LATE exactly when the network just
+    -- got worse (the "late block after a lag spike" miss). Chasing a rise at
+    -- PING_RISE (~0.5) covers the worse latency within ~3 frames (~50 ms). A
+    -- FALL still eases at PING_SMOOTHING (0.1) so a recovering/ jittery reading
+    -- doesn't twitch the window, and a lone spurious-high sample is still part-
+    -- filtered. leadTime stays clamped (<= predictionHorizon) either way, so a
+    -- fast rise can't over-lead into the shield-expiry/cooldown-burn zone.
     if smoothedPing == 0 then
         smoothedPing = currentPing
     else
-        smoothedPing = smoothedPing + (currentPing - smoothedPing) * PING_SMOOTHING
+        local k = (currentPing > smoothedPing) and PING_RISE or PING_SMOOTHING
+        smoothedPing = smoothedPing + (currentPing - smoothedPing) * k
     end
     -- Auto mode: pick the strength from your live ping instead of the manual
     -- slider. Low ping needs almost nothing; the safety margin grows with
