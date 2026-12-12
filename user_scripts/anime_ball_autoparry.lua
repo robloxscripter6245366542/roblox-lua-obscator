@@ -495,6 +495,15 @@ local Clash = {
     -- extra held blocks are harmless (server gates the cooldown).
     GRACE = 0.8,
     forceUntil = 0,
+    -- Freeze/hitch bridge (real miss report: "clash going well, game paused ~1s,
+    -- I lost"). A frame freeze runs ZERO code - no block can be sent mid-freeze -
+    -- and if it outlasts GRACE (0.8s) the clash hold expires DURING the freeze, so
+    -- on the resume frame the script has forgotten it was clashing and doesn't
+    -- re-shield, letting the first post-resume ball through. hitchGap carries the
+    -- last frame delta from updatePerFrame so the clash block can re-arm forceUntil
+    -- across a big hitch; wasActive remembers whether a clash was live going in.
+    hitchGap = 0,
+    wasActive = false,
     -- Server clash state captured straight from ClashController.Server.
     -- StartClash / EndClash (see the client game fixes). The game only sets its
     -- own ClashEffect attributes when your "Clash" VISUAL setting is on and
@@ -1513,6 +1522,7 @@ local function updatePerFrame(now)
     updateCamera(now)
     if lastFrameClock > 0 then
         local dt = now - lastFrameClock
+        Clash.hitchGap = dt   -- carried to the clash block to bridge a freeze (see Clash.hitchGap)
         -- A multi-second gap is a tab-out / loading pause, NOT gameplay stutter;
         -- feeding it in would peg frameLag to its cap and hold the panic window
         -- wide for ~0.5s after you return (spurious early firing). Only real
@@ -1523,6 +1533,8 @@ local function updatePerFrame(now)
         else
             frameLag = 0  -- resumed from a pause; start clean
         end
+    else
+        Clash.hitchGap = 0
     end
     lastFrameClock = now
     return frameLag
@@ -4561,7 +4573,20 @@ mainLoopConn = RunService.Heartbeat:Connect(function()
     -- Match-wide signal -> only mine if I'm a participant.
     if realClash and not inMyClash then realClash = false end
     if realClash then Clash.forceUntil = currentTime + Clash.GRACE end
+    -- Freeze/hitch bridge: a frame freeze longer than GRACE expires the clash
+    -- hold mid-freeze, so on the resume frame the script forgets it was clashing
+    -- and the first post-resume ball lands unblocked (real miss report: "clash
+    -- was going well, game paused ~1s, I lost"). When this frame followed a big
+    -- hitch (hitchGap) and a clash was live going INTO the hitch (wasActive) and a
+    -- ball is still in play, re-arm the hold so the resume frame re-shields at
+    -- once. Gated on closestBall so a clash that genuinely ended during the freeze
+    -- (no ball left) is not force-fired. Nothing can be blocked DURING the freeze
+    -- (no code runs); this only shrinks the gap right after it.
+    if Clash.hitchGap > 0.3 and Clash.wasActive and closestBall and not realClash then
+        Clash.forceUntil = currentTime + Clash.GRACE
+    end
     local clashActive = realClash or currentTime < Clash.forceUntil
+    Clash.wasActive = clashActive
     local clashDetected = clashActive or (#Clash.flipTimes >= Clash.MIN_FLIPS)
     -- Long-range rally hold (real miss report #2): while my clash's ball is
     -- aimed at a partner who is NOT on top of me, no path may fire - see the
