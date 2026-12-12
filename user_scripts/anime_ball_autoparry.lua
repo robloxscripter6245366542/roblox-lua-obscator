@@ -1,4 +1,4 @@
--- Anime Ball Hub - Auto Parry / Auto Spam  (WindUI)
+-- Anime Ball Hub - Auto Parry / Auto Spam  (Rayfield Gen2)
 -- Requires: ReplicatedStorage.Framework.RemoteFunction ("SwordService","Block",{camLookY})
 -- Requires: workspace.Balls (folder of ball parts/models) and workspace[Player.Name].Highlight
 
@@ -42,14 +42,14 @@ if getgenv then
 end
 
 -- ============================================
--- UI LIBRARY: WindUI (Footagesus)
+-- UI LIBRARY: Rayfield Gen2 (Sirius) - official Rayfield Interface Suite.
 -- ============================================
--- Real WindUI, fetched from its official release (with a mirror fallback).
+-- Real Rayfield Gen2, fetched from its official loader (preview build fallback).
 -- Executor-agnostic fetch: reuse a loader-provided HttpGet when present, else
 -- try game:HttpGet, else every common request() entry point.
-local WINDUI_URLS = {
-    "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
-    "https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua",
+local RAYFIELD_URLS = {
+    "https://sirius.menu/gen2",          -- official Rayfield Gen2 (stable)
+    "https://sirius.menu/gen2-preview",  -- rolling preview build, last resort
 }
 local _genv = (getgenv and getgenv()) or {}
 local function _httpGet(url)
@@ -68,8 +68,8 @@ local function _httpGet(url)
     return nil
 end
 local _loadstring = loadstring or _genv.loadstring
-local WindUI, windErr = nil, "no source"
-for _, url in ipairs(WINDUI_URLS) do
+local Rayfield, uiErr = nil, "no source"
+for _, url in ipairs(RAYFIELD_URLS) do
     local ok, lib = pcall(function()
         local src = _httpGet(url)
         if not src then error("download failed") end
@@ -77,16 +77,129 @@ for _, url in ipairs(WINDUI_URLS) do
         if not fn then error(cerr) end
         return fn()
     end)
-    if ok and type(lib) == "table" then WindUI = lib break end
-    windErr = lib
+    if ok and type(lib) == "table" then Rayfield = lib break end
+    uiErr = lib
 end
-if not WindUI then
+if not Rayfield then
     pcall(function()
         game:GetService("StarterGui"):SetCore("SendNotification", {
-            Title = "Anime Ball Hub", Text = "WindUI failed to load: " .. tostring(windErr), Duration = 8,
+            Title = "Anime Ball Hub", Text = "Rayfield failed to load: " .. tostring(uiErr), Duration = 8,
         })
     end)
-    return warn("[Anime Ball Hub] WindUI failed to load: " .. tostring(windErr))
+    return warn("[Anime Ball Hub] Rayfield failed to load: " .. tostring(uiErr))
+end
+
+-- ---- Rayfield compatibility shim -------------------------------------------
+-- The rest of this script was written against WindUI's element API. Rather than
+-- rewrite every call site, we expose the same surface (Window:Tab; tab:Section/
+-- Toggle/Slider/Paragraph/Button/Input/Image; a Paragraph's :SetDesc for live
+-- HUD updates) on top of Rayfield, so all the parry / visuals / stats logic
+-- below is untouched and only the LOOK changes. WindUI extras Rayfield has no
+-- equivalent for degrade to harmless no-ops: per-element Desc on toggles and
+-- sliders (Rayfield shows the Name only), the cosmetic logo Image, the floating
+-- open button, and runtime background-transparency.
+local WindUI
+do
+    -- Use Gen2's stock theme (no custom crimson palette). "default" is the
+    -- standard Gen2 look; swap for "cobalt", "ember", "amethyst", "frost" or
+    -- "rose" to restyle without touching anything else.
+    local RAYFIELD_THEME = "default"
+
+    -- Wrap a Gen2 tab so this script's WindUI-style element calls work on it.
+    -- Gen2 element props are lowercase; value elements save themselves unless
+    -- forgetState is set, and this script keeps its OWN settings file, so we
+    -- always pass forgetState = true to avoid double-persistence / flag clashes.
+    local function wrapTab(rtab)
+        local T = {}
+        function T:Section(c)
+            pcall(function() rtab:CreateSection({ name = (c and (c.Title or c.Name)) or "" }) end)
+        end
+        function T:Toggle(c)
+            return rtab:CreateToggle({
+                name = c.Title or "",
+                description = c.Desc,
+                value = c.Value and true or false,
+                forgetState = true,
+                callback = function(v) if c.Callback then c.Callback(v and true or false) end end,
+            })
+        end
+        function T:Slider(c)
+            local r = c.Value or {}
+            return rtab:CreateSlider({
+                name = c.Title or "",
+                description = c.Desc,
+                range = { r.Min or 0, r.Max or 100 },
+                increment = c.Step or 1,
+                value = r.Default or r.Min or 0,
+                forgetState = true,
+                callback = function(v) if c.Callback then c.Callback(v) end end,
+            })
+        end
+        function T:Paragraph(c)
+            -- Gen2 has no Paragraph; CreateText carries a title + body and its
+            -- :Set(body) is exactly the live-HUD update this script needs.
+            local ok, el = pcall(function()
+                return rtab:CreateText({ name = (c and c.Title) or "", text = (c and c.Desc) or "" })
+            end)
+            if not ok or type(el) ~= "table" then el = nil end
+            -- Stable handle whose :SetDesc the HUD updater (and nothing else)
+            -- calls each frame; it can never throw even if creation failed.
+            return {
+                SetDesc = function(_, text)
+                    if el then pcall(function() el:Set(text) end) end
+                end,
+            }
+        end
+        function T:Button(c)
+            return rtab:CreateButton({ name = c.Title or "", description = c.Desc, callback = c.Callback or function() end })
+        end
+        function T:Input(c)
+            return rtab:CreateInput({
+                name = c.Title or "",
+                description = c.Desc,
+                value = c.Value or "",
+                placeholder = c.Placeholder or "",
+                forgetState = true,
+                callback = function(text) if c.Callback then c.Callback(text) end end,
+            })
+        end
+        function T:Image() end   -- Gen2 has no image element; the logo is skipped
+        return T
+    end
+
+    local activeWindow   -- Gen2 Notify lives on the window handle, not the library
+
+    WindUI = {}
+    function WindUI:Notify(t)
+        if not activeWindow then return end
+        pcall(function()
+            activeWindow:Notify({ title = t.Title, content = t.Content, duration = t.Duration or 3 })
+        end)
+    end
+    function WindUI:AddTheme() end   -- the crimson theme is passed to CreateWindow instead
+    function WindUI:SetTheme() end
+    function WindUI:CreateWindow(cfg)
+        cfg = cfg or {}
+        local rwin = Rayfield:CreateWindow({
+            name = cfg.Title or "Menu",
+            subtitle = cfg.Author or "",
+            theme = RAYFIELD_THEME,
+            sidebarLayout = true,
+            configuration = { autoSave = false, autoLoad = false },
+        })
+        if type(rwin) ~= "table" then return nil end
+        activeWindow = rwin
+        local W = {}
+        -- Gen2 icons take asset ids, not Lucide names, so the old string icons
+        -- would just show nothing; drop them and rely on the tab label.
+        function W:Tab(c) return wrapTab(rwin:CreateTab({ name = (c and c.Title) or "Tab" })) end
+        function W:SetToggleKey() end              -- Gen2 has its own hide keybind
+        function W:SetBackgroundTransparency() end -- Gen2 manages its own surface
+        function W:EditOpenButton() end            -- Gen2 has its own collapsed pill
+        function W:SelectTab() end                 -- first visible tab opens itself
+        function W:Destroy() pcall(function() rwin:Unload() end) end
+        return W
+    end
 end
 
 -- Notifications are suppressed until the UI is fully built: some WindUI builds
