@@ -49,6 +49,122 @@ local Stats              = game:FindService("Stats")
 local LocalPlayer        = Players.LocalPlayer
 local Camera             = Workspace.CurrentCamera
 
+--// ─────────────────────  EXECUTOR COMPAT LAYER  ─────────────────────
+-- Different executors (Delta, Volt, Xeno, Potassium, Synapse, Fluxus, AWP,
+-- Codex, Krnl, Wave, Solara, Swift, Electron, Hydrogen, Macsploit/Hydrogen-M,
+-- Celery, Arceus, …) expose different globals. We never assume a specific one:
+-- every capability is feature-detected with graceful fallbacks, so the hub runs
+-- anywhere that supports the baseline (loadstring + a mouse-click or
+-- VirtualInputManager). Missing capabilities just disable the feature that needs
+-- them instead of erroring the whole script.
+local Compat = {}
+do
+    -- Resolve the global environment safely. getgenv() is the executor's shared
+    -- global table (where mouse1click, gethui, writefile, … live); fall back to
+    -- getfenv(0), then _G. Each step is pcall-guarded so an executor that
+    -- sandboxes one of them can never crash the hub at load.
+    local ENV = _G or {}
+    do
+        local ok, e = pcall(function() return getgenv and getgenv() end)
+        if ok and type(e) == "table" then ENV = e
+        else
+            local ok2, e2 = pcall(function() return getfenv and getfenv(0) end)
+            if ok2 and type(e2) == "table" then ENV = e2 end
+        end
+    end
+    -- Read a named global by name, tolerating any access error.
+    local function G(name)
+        local ok, v = pcall(function() return ENV[name] end)
+        if ok and v ~= nil then return v end
+        local ok2, v2 = pcall(function() return _G and _G[name] end)
+        if ok2 then return v2 end
+        return nil
+    end
+    local function firstFn(...)                 -- first callable from a list of values
+        for _, f in ipairs({ ... }) do if type(f) == "function" then return f end end
+        return nil
+    end
+    local synTbl = G("syn")
+
+    -- Executor name (best-effort, for the UI + tuning).
+    Compat.name = (function()
+        local f = firstFn(G("identifyexecutor"), G("getexecutorname"))
+        if f then local ok, a = pcall(f); if ok and a then return tostring(a) end end
+        if G("Delta") ~= nil then return "Delta" end
+        if G("Xeno") ~= nil then return "Xeno" end
+        if G("fluxus") ~= nil then return "Fluxus" end
+        if synTbl ~= nil then return "Synapse" end
+        if G("KRNL_LOADED") ~= nil then return "KRNL" end
+        return "Unknown"
+    end)()
+
+    -- HTTP GET across the common request APIs.
+    local httpG = G("http")
+    local synReq  = (synTbl and synTbl.request) or (httpG and httpG.request)
+    local fluxTbl = G("fluxus")
+    local httpReq = firstFn(G("http_request"), G("request"),
+                            (fluxTbl and fluxTbl.request), synReq)
+    function Compat.httpGet(url)
+        -- 1) game:HttpGet (most executors hook this)
+        local ok, res = pcall(function() return game:HttpGet(url) end)
+        if ok and type(res) == "string" and #res > 0 then return res end
+        -- 2) a request() style API returning {Body=...}
+        if httpReq then
+            local ok2, resp = pcall(httpReq, { Url = url, Method = "GET" })
+            if ok2 and type(resp) == "table" and resp.Body then return resp.Body end
+        end
+        -- 3) HttpGetAsync
+        local ok3, res3 = pcall(function() return game:HttpGetAsync(url) end)
+        if ok3 and type(res3) == "string" then return res3 end
+        return nil
+    end
+
+    -- Hidden-GUI container + protection (so the game's GUI scanners don't see us).
+    local gethuiFn = firstFn(G("gethui"), G("get_hidden_gui"))
+    function Compat.hiddenParent()
+        if gethuiFn then local ok, h = pcall(gethuiFn); if ok and h then return h end end
+        return nil
+    end
+    local protectFn = firstFn((synTbl and synTbl.protect_gui), G("protect_gui"))
+    function Compat.protect(gui)
+        if protectFn then pcall(protectFn, gui) end
+    end
+
+    -- Mouse click helpers (for the deflect). Collected once; doDeflect walks them.
+    Compat.mouse1click   = firstFn(G("mouse1click"))
+    Compat.mouse1press   = firstFn(G("mouse1press"))
+    Compat.mouse1release = firstFn(G("mouse1release"))
+
+    -- Folder creation + filesystem (multi-client sync shares a JobId via a file).
+    Compat.makefolder = firstFn(G("makefolder"), G("make_folder"))
+    Compat.writefile = firstFn(G("writefile"))
+    Compat.readfile  = firstFn(G("readfile"))
+    Compat.isfile    = firstFn(G("isfile"))
+    Compat.setclipboard = firstFn(G("setclipboard"), G("toclipboard"),
+                                  (synTbl and synTbl.write_clipboard))
+
+    -- Drawing API availability (ESP overlay).
+    local drawTbl = G("Drawing")
+    Compat.hasDrawing = type(drawTbl) == "table" and type(drawTbl.new) == "function"
+
+    -- VirtualInputManager reachable? (click fallback for the deflect)
+    local vimOk = pcall(function() return game:GetService("VirtualInputManager") end)
+
+    -- ── Capability flags: the UI only builds a feature if its capability is
+    --    present, so an executor that lacks something simply won't show it.
+    --    Re-running the hub on a different executor re-detects and rebuilds.
+    Compat.caps = {
+        Click   = (Compat.mouse1click ~= nil)
+                  or (Compat.mouse1press ~= nil and Compat.mouse1release ~= nil)
+                  or vimOk,                         -- deflect / parry / farm / curve
+        Drawing = Compat.hasDrawing,                -- Drawing-based ESP (boxes/names/tracers)
+        Http    = (synReq ~= nil) or (httpReq ~= nil) or true, -- http (Rayfield UI, targeted hop)
+        Teleport= pcall(function() return game:GetService("TeleportService") end), -- server hop
+        HiddenUI= (gethuiFn ~= nil),                -- stealth GUI container
+        FileSystem = (Compat.writefile ~= nil and Compat.readfile ~= nil), -- multi-client sync
+    }
+end
+
 --// ────────────────────────  SMALL UTILITIES  ────────────────────────
 local function safe(fn, ...)            -- pcall wrapper that returns nil on error
     local ok, a, b, c = pcall(fn, ...)
@@ -167,9 +283,31 @@ local Config = {
     FarmRejoinOnDeath  = false,        -- hop to a fresh server if we die (fresh round faster)
     PadPosition        = nil,          -- Vector3 of the entry pad ("blue thing"); auto-found or set
 
+    -- Auto Curve (aim the camera at a target when deflecting so the ball curves
+    -- toward them — the game derives the deflect direction from the camera look
+    -- vector / GetCameraLookVector, so this needs no remote)
+    AutoCurve          = false,
+    CurveMode          = "At Target",  -- "At Target" | "Direction" — aim at a player, or a fixed/random way
+    CurveTarget        = "Nearest",    -- (At Target) "Nearest" | "Lowest HP" | "Most Threatened" | "Random"
+    CurveDirection     = "Random",     -- (Direction) "Random" | "Left" | "Right" | "Up" | "Down" | "Forward" | "Back"
+    CurveSmooth        = true,         -- tween the camera (looks human) vs hard snap
+    CurveStrength      = 1.0,          -- 0..1 blend toward the aim
+
+    -- Multi-Client Sync (multi-boxing: get several of YOUR clients into the same
+    -- server to farm together). Uses the executor filesystem to share this game's
+    -- JobId between clients on the same PC; others teleport to it. You still open
+    -- each client/account yourself — a script can't launch Roblox windows.
+    MultiAutoJoin      = false,        -- periodically join the shared server if not already in it
+
     -- Boss Farm (enter the event/boss portal and farm the boss with auto-parry)
     BossFarm           = false,
     BossAutoEnter      = true,         -- walk into the portal when it's open
+
+    -- Auto Dodge (sidestep incoming hazards/projectiles while still parrying —
+    -- movement and parry are independent channels, so it dodges AND blocks at once)
+    AutoDodge          = false,
+    DodgeRadius        = 26,           -- studs; react to hazards closing within this
+    DodgeBossOnly      = false,        -- only auto-dodge while in a boss fight
 
     -- Server Hop (generic: continue the farm on AFK-kick / dead/empty server / to find a boss)
     ServerHop          = false,
@@ -285,12 +423,12 @@ end
 local VIM = safe(function() return game:GetService("VirtualInputManager") end)
 local function doDeflect()
     -- 1) executor one-shot click (widest support, no coords, triggers UIS)
-    if type(mouse1click) == "function" then
-        if pcall(mouse1click) then return true end
+    if Compat.mouse1click then
+        if pcall(Compat.mouse1click) then return true end
     end
     -- 2) press/release pair
-    if type(mouse1press) == "function" and type(mouse1release) == "function" then
-        local ok = pcall(function() mouse1press(); mouse1release() end)
+    if Compat.mouse1press and Compat.mouse1release then
+        local ok = pcall(function() Compat.mouse1press(); Compat.mouse1release() end)
         if ok then return true end
     end
     -- 3) VirtualInputManager at screen centre (ignores GUI-over-mouse issues)
@@ -371,11 +509,96 @@ local function threatInfo(ball)
     return dist / closing     -- time to impact (s)
 end
 
+-- ── AUTO CURVE ──────────────────────────────────────────────────────
+-- Death Ball derives a deflect's direction from the player's CAMERA look vector
+-- (GetCameraLookVector / CalculateNewLookVector / ServerGetLookDirection), and the
+-- ball then seeks that heading (TargetSeekLock / CurveSeekDelay). So to "curve"
+-- the ball at an enemy we just point the camera at them at the instant we deflect
+-- — no remote, pure client aim. CurveStrength blends the aim (1 = dead-on, lower
+-- = a gentler curve).
+local function myRoot()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function enemyHRP(plr)
+    local c = plr.Character
+    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    if hrp and hum and hum.Health > 0 then return hrp, hum end
+    return nil
+end
+-- Pick who to curve the ball toward.
+local function pickCurveTarget()
+    local origin = myRoot()
+    if not origin then return nil end
+    local mode = Config.CurveTarget
+    local best, bestScore
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local hrp, hum = enemyHRP(plr)
+            if hrp then
+                local d = (hrp.Position - origin.Position).Magnitude
+                local score
+                if mode == "Lowest HP" then
+                    score = -(hum.Health)                    -- lowest health first
+                elseif mode == "Random" then
+                    score = math.random()
+                elseif mode == "Most Threatened" then
+                    -- the player the ball is currently aimed at (finish them), else nearest
+                    local ball = ParryState.ball
+                    local tgt  = ball and getBallTarget(ball)
+                    score = (tgt == plr) and 1e6 or -d
+                else -- "Nearest"
+                    score = -d
+                end
+                if not bestScore or score > bestScore then best, bestScore = hrp, score end
+            end
+        end
+    end
+    return best
+end
+-- Work out the world point to aim at for a chosen fixed/random direction.
+local function curveDirectionPoint(cam, origin)
+    local dir = Config.CurveDirection
+    if dir == "Random" then
+        local opts = { "Left", "Right", "Up", "Down", "Forward", "Back" }
+        dir = opts[math.random(1, #opts)]
+    end
+    local cf = cam.CFrame
+    local vec
+    if     dir == "Left"    then vec = -cf.RightVector
+    elseif dir == "Right"   then vec =  cf.RightVector
+    elseif dir == "Up"      then vec =  cf.UpVector
+    elseif dir == "Down"    then vec = -cf.UpVector
+    elseif dir == "Back"    then vec = -cf.LookVector
+    else                          vec =  cf.LookVector  end       -- Forward
+    return origin.Position + vec * 60
+end
+-- Aim the camera (blended by strength) so the deflect curves. Called at deflect time.
+local function applyCurveAim()
+    if not Config.AutoCurve then return end
+    local cam = Workspace.CurrentCamera
+    local origin = myRoot()
+    if not cam or not origin then return end
+    local aimPoint
+    if Config.CurveMode == "Direction" then
+        aimPoint = curveDirectionPoint(cam, origin)
+    else
+        local targetHRP = pickCurveTarget()
+        if not targetHRP then return end
+        aimPoint = targetHRP.Position
+    end
+    local want = CFrame.lookAt(cam.CFrame.Position, aimPoint)
+    local strength = math.clamp(Config.CurveStrength or 1, 0, 1)
+    pcall(function() cam.CFrame = cam.CFrame:Lerp(want, strength) end)
+end
+
 -- Auto-parry loop (Heartbeat). Human-like: one parry per approach, fired at a
 -- randomized moment before impact (never frame-perfect, never 100% consistent),
 -- with an optional deliberate miss — the behaviour Death Ball's statistical
 -- "Cheating:Auto Parry" detector looks for is exactly consistency, so we avoid it.
 local function fireDeflect()
+    applyCurveAim()               -- aim the curve the instant before we deflect
     if doDeflect() then
         ParryState.lastParry = now()
         if Config.NotifyOnParry and _G.__DBHub_Notify then
@@ -523,7 +746,7 @@ end
 -- Drawing-based overlay (boxes/names/health/distance/tracers) + Highlight chams.
 -- Everything is pooled per player and fully cleaned on Unload / player leave.
 
-local hasDrawing = type(Drawing) == "table" and type(Drawing.new) == "function"
+local hasDrawing = Compat.hasDrawing
 
 local function newDraw(class, props)
     if not hasDrawing then return nil end
@@ -1105,9 +1328,9 @@ local function hopServer()
     -- 1) pick a specific instance from the public server list
     pcall(function()
         local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(placeId)
-        local raw = game:HttpGet(url)
+        local raw = Compat.httpGet(url)
         local HttpService = game:GetService("HttpService")
-        local data = HttpService:JSONDecode(raw)
+        local data = raw and HttpService:JSONDecode(raw)
         if data and data.data then
             for _, s in ipairs(data.data) do
                 if s.playing and s.maxPlayers and s.playing < s.maxPlayers and s.id ~= game.JobId then
@@ -1122,6 +1345,66 @@ local function hopServer()
     if not hopped then
         pcall(function() TeleportService:Teleport(placeId, LocalPlayer) end)
     end
+end
+
+-- ── MULTI-CLIENT SYNC (multi-boxing) ────────────────────────────────
+-- Gets several of YOUR OWN clients onto the same server. One client "shares" the
+-- server it's in by writing this game's JobId to a file in the executor's
+-- workspace folder; the other clients read it and TeleportToPlaceInstance in.
+-- Cross-instance coordination is file-based because that's all a client script
+-- has — it cannot launch Roblox windows, so you still open each account yourself.
+-- Flat filename (no subfolder) so it works even on executors without makefolder.
+local MULTI_FILE = ("DeathBallHub_share_%d.txt"):format(game.PlaceId)
+local Multi = { lastJoin = 0, lastSeen = nil }
+
+-- Host: publish the server I'm in so other clients can follow me here.
+local function shareServer()
+    if not Compat.writefile then return false, "This executor has no writefile." end
+    local ok = pcall(function() Compat.writefile(MULTI_FILE, game.JobId) end)
+    if ok and Compat.setclipboard then pcall(Compat.setclipboard, game.JobId) end
+    if ok and _G.__DBHub_Notify then _G.__DBHub_Notify("Multi-Client", "Shared this server. Other clients can Join.", 4) end
+    return ok
+end
+
+-- Follower: read the shared JobId and teleport into that exact server instance.
+local function joinSharedServer()
+    if not TeleportService then return false end
+    if not (Compat.readfile and Compat.isfile) then
+        if _G.__DBHub_Notify then _G.__DBHub_Notify("Multi-Client", "This executor can't read the share file.", 4) end
+        return false
+    end
+    if os.time() - Multi.lastJoin < 12 then return false end     -- don't spam teleports
+    local jobId
+    pcall(function() if Compat.isfile(MULTI_FILE) then jobId = Compat.readfile(MULTI_FILE) end end)
+    if type(jobId) ~= "string" or #jobId < 10 then return false end
+    jobId = jobId:gsub("%s+", "")
+    if jobId == game.JobId then return false end                 -- already here
+    Multi.lastJoin = os.time()
+    if _G.__DBHub_Notify then _G.__DBHub_Notify("Multi-Client", "Joining shared server…", 3) end
+    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, LocalPlayer) end)
+    return true
+end
+
+-- Auto-join watchdog: if enabled and a different shared server is published, hop
+-- the follower clients onto it. Checked slowly.
+local function startMultiJoinLoop()
+    local L = Maid:loop()
+    local lastCheck = 0
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.MultiAutoJoin then return end
+        if not (Compat.readfile and Compat.isfile) then return end
+        if now() - lastCheck < 6 then return end
+        lastCheck = now()
+        local jobId
+        pcall(function() if Compat.isfile(MULTI_FILE) then jobId = Compat.readfile(MULTI_FILE) end end)
+        if type(jobId) == "string" then
+            jobId = jobId:gsub("%s+", "")
+            if #jobId >= 10 and jobId ~= game.JobId and jobId ~= Multi.lastSeen then
+                Multi.lastSeen = jobId
+                joinSharedServer()
+            end
+        end
+    end))
 end
 
 -- The farm itself: self-contained parrying + state machine. Runs at ~6 Hz.
@@ -1197,6 +1480,59 @@ local function startServerHopLoop()
     end))
 end
 
+-- ── AUTO DODGE ──────────────────────────────────────────────────────
+-- Sidesteps incoming hazards (boss projectiles / sweeping parts) while the parry
+-- loop keeps blocking — movement and the deflect click are independent channels,
+-- so it dodges AND blocks at the same time. Heuristic + cheap: it only reacts to
+-- FAST parts closing on you within DodgeRadius, never the ball or a player.
+local function isHazard(part, myPos, ballPart)
+    if part == ballPart then return false end
+    if Players:GetPlayerFromCharacter(part.Parent) then return false end           -- a player's part
+    if LocalPlayer.Character and part:IsDescendantOf(LocalPlayer.Character) then return false end
+    local vel = safe(function() return part.AssemblyLinearVelocity end) or Vector3.zero
+    if vel.Magnitude < 30 then return false end                                     -- must be fast
+    local to = myPos - part.Position
+    local d  = to.Magnitude
+    if d > Config.DodgeRadius then return false end
+    if vel.Unit:Dot(to.Unit) <= 0.35 then return false end                          -- must be closing on me
+    return true, d, vel
+end
+
+local function startDodgeLoop()
+    local L = Maid:loop()
+    local lastScan = 0
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.AutoDodge then return end
+        if Config.DodgeBossOnly and not (Config.BossFarm and inRound()) then return end
+        if now() - lastScan < 0.08 then return end          -- ~12 Hz
+        lastScan = now()
+        local hum, hrp = getHum()
+        if not hrp or not hum or hum.Health <= 0 then return end
+        local myPos = hrp.Position
+        local ballPart = ParryState.ball
+        -- find the most imminent hazard (closest closing part)
+        local worst, worstD, worstVel
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local haz, dist, vel = isHazard(d, myPos, ballPart)
+                if haz and (not worstD or dist < worstD) then
+                    worst, worstD, worstVel = d, dist, vel
+                end
+            end
+        end
+        if worst then
+            -- step perpendicular to the hazard's travel (horizontal), away from it
+            local flatVel = Vector3.new(worstVel.X, 0, worstVel.Z)
+            if flatVel.Magnitude < 0.1 then return end
+            local perp = Vector3.new(-flatVel.Z, 0, flatVel.X).Unit
+            -- choose the side that moves us further from the hazard's path
+            local side = ((myPos - worst.Position):Dot(perp) >= 0) and 1 or -1
+            local goal = myPos + perp * side * 10
+            pcall(function() hum:MoveTo(goal) end)
+        end
+    end))
+end
+
 --// ══════════════════════════════  UNLOAD  ═══════════════════════════
 local WindowRef           -- forward decl so Unload can close it
 local function Unload()
@@ -1233,13 +1569,10 @@ local function makeKillButton()
     -- Hide from the game's GUI scanners: prefer the executor hidden container,
     -- and protect it from CoreGui enumeration where the executor supports it.
     pcall(function()
-        gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+        gui.Parent = Compat.hiddenParent() or game:GetService("CoreGui")
     end)
     if not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
-    pcall(function()
-        local protect = (syn and syn.protect_gui) or protect_gui
-        if protect then protect(gui) end
-    end)
+    Compat.protect(gui)
     _G.__DBHub_KillGui = gui
 
     local btn = Instance.new("TextButton")
@@ -1258,7 +1591,9 @@ end
 
 --// ═══════════════════════════  RAYFIELD GEN 2  ══════════════════════
 local okUI, Rayfield = pcall(function()
-    return loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+    local src = Compat.httpGet("https://sirius.menu/gen2")
+    if not src then error("no http") end
+    return loadstring(src)()
 end)
 
 local function runHeadless(reason)
@@ -1266,7 +1601,7 @@ local function runHeadless(reason)
     if getgenv then getgenv().DeathBallHub_Config = Config end
     makeKillButton()
     startParryLoop(); startESPLoop(); startMovementLoops(); startVisualLoops(); startAntiAFK()
-    startNoCooldownLoop(); startCosmeticsLoop(); startFarmLoop(); startServerHopLoop()
+    startNoCooldownLoop(); startCosmeticsLoop(); startFarmLoop(); startServerHopLoop(); startDodgeLoop(); startMultiJoinLoop()
     if getgenv then
         local g = getgenv(); g.DeathBallHub_Loaded = true; g.DeathBallHub_Unload = Unload
     end
@@ -1387,6 +1722,37 @@ Toggle(Combat, { name = "Spam Only When Threatened",
     description = "Only machine-gun while a ball is actually closing on you (cleaner)",
     value = true, callback = function(v) Config.MaxSpamOnlyThreat = v end })
 
+Section(Combat, "Auto Curve")
+Text(Combat, { name = "Auto Curve",
+    title = "Auto Curve",
+    body  = "Death Ball reads your CAMERA look direction to decide where a deflect sends the ball, then the ball seeks that heading. Auto Curve points your camera at a chosen enemy the instant you deflect, so the ball curves at them — no remote, pure aim. Strength 1 = dead-on; lower = a softer curve so it looks less robotic.",
+    content = "Aims your camera at a target when you deflect so the ball curves at them (the game uses camera look direction)." })
+Toggle(Combat, { name = "Auto Curve", description = "Curve/aim your deflect",
+    value = false, callback = function(v) Config.AutoCurve = v end })
+Dropdown(Combat, { name = "Curve Mode",
+    description = "At Target = aim at a player · Direction = curve a fixed/random way",
+    options = { "At Target", "Direction" }, value = "At Target",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.CurveMode = v end
+    end })
+Dropdown(Combat, { name = "Curve Target", description = "(At Target mode) who to send the ball to",
+    options = { "Nearest", "Lowest HP", "Most Threatened", "Random" }, value = "Nearest",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.CurveTarget = v end
+    end })
+Dropdown(Combat, { name = "Curve Direction", description = "(Direction mode) which way to curve — Random varies each hit",
+    options = { "Random", "Left", "Right", "Up", "Down", "Forward", "Back" }, value = "Random",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.CurveDirection = v end
+    end })
+Slider(Combat, { name = "Curve Strength", range = { 10, 100 }, increment = 5, value = 100, suffix = "%",
+    callback = function(v) Config.CurveStrength = v / 100 end })
+Toggle(Combat, { name = "Smooth Curve", description = "Blend the aim instead of a hard snap",
+    value = true, callback = function(v) Config.CurveSmooth = v end })
+
 Section(Combat, "Stealth (Anti-Cheat)")
 Text(Combat, { name = "How detection works",
     title = "How detection works",
@@ -1424,17 +1790,21 @@ Toggle(EspTab, { name = "Ball Chams", description = "Solid see-through fill on t
     value = false, callback = function(v) Config.BallChams = v end })
 
 Section(EspTab, "Players")
-if not hasDrawing then
-    Text(EspTab, { name = "Note", title = "Note",
-        body = "No Drawing API on this executor — only Highlight-based ESP works (Boxes/Names/Tracers off).",
-        content = "No Drawing API on this executor — only Highlight-based ESP works." })
-end
 Toggle(EspTab, { name = "Player ESP", value = false, callback = function(v) Config.PlayerESP = v end })
-Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
-Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
-Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
-Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
-Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
+-- Boxes / Names / Health / Distance / Tracers need the Drawing API. On an executor
+-- without it these controls are REMOVED (not just disabled) — Highlight-based chams
+-- below still work. Re-run on a Drawing-capable executor and they reappear.
+if hasDrawing then
+    Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
+    Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
+    Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
+    Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
+    Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
+else
+    Text(EspTab, { name = "Drawing not supported", title = "Drawing not supported",
+        body = ("%s has no Drawing API, so Boxes/Names/Health/Distance/Tracers are hidden. Highlight chams, Glow Ball Target and team color still work."):format(Compat.name),
+        content = "No Drawing API on this executor — overlay ESP hidden; Highlight chams still work." })
+end
 Toggle(EspTab, { name = "Highlight (Chams)", value = false, callback = function(v) Config.ESP_Highlight = v end })
 Toggle(EspTab, { name = "Glow Ball Target", description = "Red-glow whoever the ball is chasing",
     value = false, callback = function(v) Config.ESP_TargetGlow = v end })
@@ -1518,6 +1888,18 @@ Toggle(FarmTab, { name = "Boss Farm", description = "Enter the boss portal and f
 Toggle(FarmTab, { name = "Auto-Enter Portal", value = true,
     callback = function(v) Config.BossAutoEnter = v end })
 
+Section(FarmTab, "Auto Dodge")
+Text(FarmTab, { name = "Auto Dodge",
+    title = "Auto Dodge",
+    body  = "Sidesteps incoming hazards — boss projectiles and sweeping parts — by moving your character out of their path. It runs on the movement channel while the parry runs on the input channel, so you DODGE and BLOCK at the same time. It only reacts to fast parts actually closing on you (never the ball or another player).",
+    content = "Sidesteps fast incoming hazards while the parry keeps blocking — dodge + block at once." })
+Toggle(FarmTab, { name = "Auto Dodge", description = "Dodge incoming boss hazards automatically",
+    value = false, callback = function(v) Config.AutoDodge = v end })
+Toggle(FarmTab, { name = "Dodge In Boss Only", description = "Only auto-dodge during a boss fight",
+    value = false, callback = function(v) Config.DodgeBossOnly = v end })
+Slider(FarmTab, { name = "Dodge Radius", range = { 10, 60 }, increment = 2, value = 26, suffix = " studs",
+    callback = function(v) Config.DodgeRadius = v end })
+
 Section(FarmTab, "Server Hop")
 Text(FarmTab, { name = "Server hop note",
     title = "Server hop note",
@@ -1532,6 +1914,23 @@ Toggle(FarmTab, { name = "Hop To Find Boss", description = "Keep hopping until a
 Slider(FarmTab, { name = "Hop If Players Below", range = { 1, 12 }, increment = 1, value = 2, suffix = " players",
     callback = function(v) Config.HopWhenEmptyBelow = v end })
 Button(FarmTab, { name = "Hop Now", callback = function() pcall(hopServer) end })
+
+Section(FarmTab, "Multi-Client (Multi-Box)")
+if Compat.caps.FileSystem then
+    Text(FarmTab, { name = "Multi-client",
+        title = "Multi-client",
+        body  = "Farm with several of YOUR clients in one server. On the client that's already in a good server, press \"Share This Server\". On each other client (open the other accounts yourself — a script can't launch Roblox), press \"Join Shared Server\", or turn on Auto-Join so they follow automatically. Clients coordinate through a shared file, so they must be on the same PC / same executor folder.",
+        content = "Share one client's server, then Join (or Auto-Join) from your other clients so they all farm together." })
+    Button(FarmTab, { name = "Share This Server", callback = function() pcall(shareServer) end })
+    Button(FarmTab, { name = "Join Shared Server", callback = function() pcall(joinSharedServer) end })
+    Toggle(FarmTab, { name = "Auto-Join Shared", description = "Follow the shared server automatically when it changes",
+        value = false, callback = function(v) Config.MultiAutoJoin = v end })
+else
+    Text(FarmTab, { name = "Multi-client unavailable",
+        title = "Multi-client unavailable",
+        body  = ("%s doesn't expose writefile/readfile, so multi-client sync is hidden. Run the hub on an executor with filesystem support to use it."):format(Compat.name),
+        content = "No filesystem API on this executor — multi-client sync hidden." })
+end
 
 -- ── SKINS TAB ───────────────────────────────────────────────────────
 local Skins = Tab("Skins", 10723379683)
@@ -1581,6 +1980,16 @@ Button(Set, { name = "Rejoin Server", callback = function()
     safe(function() game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer) end)
 end })
 Button(Set, { name = "Unload Hub", callback = function() pcall(Unload) end })
+Section(Set, "Compatibility")
+do
+    local c = Compat.caps
+    local function yn(b) return b and "yes" or "no" end
+    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nFeatures your executor can't support are hidden from these tabs; re-run on another executor to pick up the rest.")
+        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem))
+    Text(Set, { name = "Detected capabilities", title = "Detected capabilities",
+        body = summary, content = summary })
+end
+
 Section(Set, "About")
 Text(Set, { name = "Death Ball Hub",
     title = "Death Ball Hub",
@@ -1624,6 +2033,8 @@ startNoCooldownLoop()
 startCosmeticsLoop()
 startFarmLoop()
 startServerHopLoop()
+startDodgeLoop()
+startMultiJoinLoop()
 
 if getgenv then
     local g = getgenv()
