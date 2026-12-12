@@ -85,10 +85,15 @@ local CONFIG = {
     -- Auto-forced ON only if the executor has no appendfile.
     PerScriptFiles = false,
 
-    -- Upload: when the code is too big for the clipboard, POST it to a paste
-    -- host and copy a RAW LINK instead. 0x0.st returns a direct raw URL and
-    -- needs no API key. Skipped if the dump is bigger than UploadCap (the
-    -- whole thing has to fit in memory to POST it).
+    -- CopyChunks: copy the CODE ITSELF to the clipboard in clipboard-sized
+    -- pieces (no links to open). Paste a chunk, press ] for the next (or [
+    -- for the previous, or getgenv().MobileDumper_Next()), repeat. ON by
+    -- default; when on, it is used instead of the upload/link flow.
+    CopyChunks     = true,
+    ClipChunkSize  = 800000,     -- bytes per clipboard chunk (safe paste size)
+
+    -- Upload (fallback when CopyChunks is off): POST the code to a paste host
+    -- and write a RAW LINK to _LINK.txt. Big dumps are split into 9 MB parts.
     Upload         = true,
     UploadUrl      = "https://0x0.st",
     UploadCap      = 250000000,  -- ~250 MB max; chunked at 9 MB/part, so 25+ links
@@ -476,7 +481,41 @@ local function run()
     elseif combinedOK and readfile_fn then
         local okR, all = pcall(readfile_fn, combinedPath)
         if okR and type(all) == "string" then
-            if CONFIG.Upload and #all <= CONFIG.UploadCap then
+            if CONFIG.CopyChunks and setclipboard_fn then
+                -- Copy the CODE ITSELF to the clipboard, in clipboard-sized
+                -- chunks. Paste chunk 1, press ] (or run getgenv().MobileDumper_Next())
+                -- for the next, paste, repeat - grab as many chunks as you need.
+                local chunks = {}
+                for i = 1, #all, CONFIG.ClipChunkSize do
+                    chunks[#chunks + 1] = all:sub(i, i + CONFIG.ClipChunkSize - 1)
+                end
+                local total = #chunks
+                local cur = 0
+                local G = getgenv_fn()
+                local function copyChunk(idx)
+                    if idx < 1 or idx > total then return end
+                    cur = idx
+                    pcall(setclipboard_fn, chunks[idx])
+                    pcall(writefile_fn, linkPath,
+                        ("CLIPBOARD CHUNK %d/%d copied. Paste it, then press ] for next (or [ for previous).\n"
+                         .. "Or run getgenv().MobileDumper_Next() / MobileDumper_Prev().\n"
+                         .. "Join all %d chunks in order for the full code."):format(idx, total, total))
+                    notify(("Copied chunk %d/%d - paste it, then ] for next"):format(idx, total))
+                end
+                G.MobileDumper_Next = function() copyChunk(math.min(cur + 1, total)) end
+                G.MobileDumper_Prev = function() copyChunk(math.max(cur - 1, 1)) end
+                G.MobileDumper_Chunk = copyChunk          -- jump to any chunk number
+                G.MobileDumper_ChunkCount = total
+                local okU, UIS = pcall(function() return game:GetService("UserInputService") end)
+                if okU and UIS then
+                    UIS.InputBegan:Connect(function(i, gpe)
+                        if gpe then return end
+                        if i.KeyCode == Enum.KeyCode.RightBracket then G.MobileDumper_Next()
+                        elseif i.KeyCode == Enum.KeyCode.LeftBracket then G.MobileDumper_Prev() end
+                    end)
+                end
+                copyChunk(1)
+            elseif CONFIG.Upload and #all <= CONFIG.UploadCap then
                 -- Write a pending marker FIRST so _LINK.txt is never empty,
                 -- then upload in the BACKGROUND: a slow or hung request must
                 -- not block the run from finishing. The link/error replaces
