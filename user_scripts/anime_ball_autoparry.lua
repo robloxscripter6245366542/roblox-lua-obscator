@@ -392,7 +392,7 @@ local Clash = {
     -- "a clash is happening" is NOT "I'm in the clash". Without this gate a
     -- bystander within parry range fired a block every frame at other people's
     -- clash (180 blocks in 3s in the sandbox) - burning the 1s cooldown and the
-    -- game's 120 req/s remote budget right before the ball came for them.
+    -- game's ~40 req/s NetRay budget right before the ball came for them.
     -- I'm a participant if a ball targeted me within PART_WINDOW seconds (in a
     -- clash the target flips to each clasher every exchange) or the ball is
     -- within NEAR studs of me (the exchange is happening on top of me).
@@ -596,7 +596,7 @@ GameAP.want         = setting("GameAutoParry", false)
 Clash.HL            = { on = setting("BallHitLogger", true) }   -- Ball Hit Logger (see BALL HIT LOGGER)
 AutoDash.enabled    = setting("AutoDash", false)
 Clash.retOn         = setting("ReturnPreShield", true)
-Clash.rate          = math.clamp(setting("ClashSpeed", 85), 30, 110)
+Clash.rate          = math.clamp(setting("ClashSpeed", 30), 15, 36)
 AutoDash.range      = math.clamp(setting("AutoDashRange", AutoDash.range), 6, 30)
 AutoDash.closing    = math.clamp(setting("AutoDashClosing", AutoDash.closing), 10, 120)
 AutoDash.angle      = math.clamp(setting("AutoDashAngle", AutoDash.angle), 0, 90)
@@ -902,8 +902,9 @@ HUD.AutoDash = paragraph(Tabs.Parry, "Auto-Dash Status", "Off")
 -- ============================================
 section(Tabs.Spam, "Auto Spam Status")
 slider(Tabs.Spam, "ClashSpeed", "Clash Speed (blocks/s)",
-    "How fast it blocks during a clash. The game drops requests above 120/s total and can lock the remote "
-        .. "for ~15s, so above ~100 risks LOSING the clash. 85 = fastest safe default", 30, 110, 5, Clash.rate, function(v)
+    "How fast it blocks during a clash. The game's limiter times you out (can pull you from the match) above "
+        .. "~40/s total, so this is hard-capped at 36 to leave room for dash/abilities. 30 = fastest safe "
+        .. "default; raise toward 36 only if you never dash mid-clash", 15, 36, 1, Clash.rate, function(v)
     Clash.rate = v
 end)
 toggle(Tabs.Spam, "SmartClash", "Smart Clash Detection",
@@ -1921,27 +1922,33 @@ end
 --     DefaultCooldown 1), and a SUCCESSFUL parry RESETS the cooldown - so you can
 --     re-block instantly the moment a return lands. One well-TIMED block per
 --     return wins a clash; extra sends just get cooldown-rejected by the server.
---   * Every remote call shares the game's NetRay budget - 120 requests/sec global
---     and 20 per 0.1s burst (RATE_LIMIT defaults). Blow it and requests are
---     DROPPED and a circuit breaker locks the remote out for ~15s. Flooding the
---     block therefore makes the game silently EAT the block that would've saved
---     you, and you lose the clash. (This is why the old click-storm lost clashes.)
--- Two send rates, both kept UNDER the game's limit so nothing is ever dropped:
---   * lone ball: ~30/s - one well-timed block per return is all a single ball
---     needs, and it barely touches the budget.
---   * CLASH: ~70/s - the clash WINNER is decided server-side (code we can't see),
---     and in practice a faster clicker overruns a slower one, so in a clash we
---     click as fast as we safely can. 70/s is ~7 per 0.1s (burst limit 20) and
---     leaves ~50/s of the 120/s global budget for movement/dash/abilities - so it
---     out-clicks a human/most autoclickers WITHOUT the flood that got dropped and
---     lost clashes before. Up to CLASH_INFLIGHT concurrent requests so high ping
---     still reaches that rate; the interval still caps the actual send rate, so
---     concurrency can't push us over the limit.
-local BLOCK_SEND_INTERVAL = 0.033  -- lone ball: ~30/s
-local CLASH_SEND_INTERVAL = 0.009  -- clash: fire every frame, up to ~110/s on a
-                                   -- high-refresh device - as close to the 120/s
-                                   -- limit as is safe (leaves ~10/s so a dash /
-                                   -- ability can't tip you over and get dropped)
+--   * Every remote call runs through NetRay's per-player rate limiter
+--     (ServerManager.CheckRateLimit). For THIS game the cap is ~40 requests/sec
+--     per player (MaxRequests / TimeWindow), plus a tighter per-0.1s burst
+--     sub-limit. Cross it and NetRay sets a cooldown + SetPlayerTimeout on you:
+--     your blocks are dropped/queued for several seconds, which in a match reads
+--     as getting kicked out of the clash (and can look like a kick/removal).
+--     IMPORTANT: this is server-side and counts EVERY call, including the ones
+--     the sword cooldown rejects - so a flood of rejected blocks still burns the
+--     budget and still trips the timeout. Staying under 40 is the whole game.
+-- So we never try to beat the 40 cap - we ride just UNDER it and let the ONE
+-- block that lands in each cooldown window do the work. Two send rates:
+--   * lone ball: ~30/s ceiling - one well-timed block per return is all a single
+--     ball needs; it almost never reaches this, so the budget is barely touched.
+--   * CLASH: default ~30/s, hard-capped at 36/s (CLASH_SEND_INTERVAL below). The
+--     clash winner is decided server-side and a faster clicker tends to overrun a
+--     slower one, so we click as fast as is SAFE - but 36/s + the 2-token burst
+--     tops out under 38 in any 1s, leaving >=2/s (>=8/s at the 30 default) of the
+--     40 budget for movement/dash/abilities so they can't tip you over. The sword
+--     cooldown only honours ~3 of these a second anyway; the extra sends are pure
+--     timing insurance so one lands the instant each window opens, NOT an attempt
+--     to push more parries than the cooldown allows (which is impossible).
+local BLOCK_SEND_INTERVAL = 0.033  -- lone ball: ~30/s ceiling
+local CLASH_SEND_INTERVAL = 0.0277 -- clash HARD floor: >= 27.7 ms between sends =
+                                   -- max 36/s no matter the frame rate, so a
+                                   -- high-refresh display or a stray double-fire
+                                   -- can never cross the ~40/s limiter and time
+                                   -- you out mid-match
 local CLASH_INFLIGHT = 2
 local blocksInFlight = 0
 local lastBlockSendTime = -1
@@ -1978,13 +1985,19 @@ local function fireBlockRemote(clash, why)
     end
     if clash then
         -- Clash: a token bucket at Clash.rate blocks/s instead of "one per
-        -- frame". On a 60 fps client the old per-frame gate capped a clash at
-        -- ~60/s; the bucket lets up to 2 go in one frame so the clash reaches
-        -- the chosen rate (default 85/s) - still under the game's 120/s budget
-        -- and far under its 20-per-0.1s burst limit (bucket holds at most 2).
+        -- frame". The bucket lets up to 2 go in one frame so the clash reaches
+        -- the chosen rate (default 30/s, max 36/s) even after a stalled frame.
+        -- Over any 1s window this tops out at Clash.rate + 2 (<= 38), staying
+        -- under the game's ~40/s NetRay limiter with room for other calls.
         Clash.tokens = math.min(2, (Clash.tokens or 0) + (nowT - (Clash.tokenAt or nowT)) * Clash.rate)
         Clash.tokenAt = nowT
         if Clash.tokens < 1 then return false end
+        -- Hard floor on top of the bucket: never send two clash blocks closer
+        -- than CLASH_SEND_INTERVAL (27.7 ms = 36/s). The bucket caps the AVERAGE;
+        -- this caps the INSTANTANEOUS rate so no burst - bucket catch-up, a probe,
+        -- a high-refresh display - can ever cross the limiter and get you timed
+        -- out of the match. (The probe below is exempt: it replaces a real send.)
+        if not probe and nowT - lastBlockSendTime < CLASH_SEND_INTERVAL then return false end
     elseif nowT - lastBlockSendTime < BLOCK_SEND_INTERVAL then
         return false
     end
@@ -1992,9 +2005,9 @@ local function fireBlockRemote(clash, why)
     -- fixed cap of 2 limited a clash to ~2/RTT blocks reaching the server (about
     -- 15/s at 130 ms, 10/s at 200 ms) whatever the send interval - and if the
     -- server uses up the shield on each parry, a point-blank clash drops returns
-    -- (pointblank_hold: 36/60 held at 200 ms). Scale it with ping so ~70/s can
-    -- arrive; CLASH_SEND_INTERVAL still caps the actual send rate under the
-    -- game's 120/s budget, so this never floods.
+    -- (pointblank_hold: 36/60 held at 200 ms). Scale it with ping so the full
+    -- ~36/s can arrive; CLASH_SEND_INTERVAL still hard-caps the actual send rate
+    -- under the game's ~40/s limiter, so this never floods.
     -- Not in a long-range rally (Clash.farRally: no game clash, nobody within
     -- PARTNER_NEAR): there a burst of clash-rate blocks in flight does nothing
     -- for the ball - the opponent's return takes most of a second - but one of
@@ -2014,9 +2027,9 @@ local function fireBlockRemote(clash, why)
         -- clash the server's replies stalled for ~0.2s, the in-flight cap filled
         -- and sending STOPPED for 0.16s - the ball got through that gap. Raising
         -- the cap outright is unsafe: if it's the UPLOAD that stalled, every
-        -- queued block lands at once when it clears and the game drops anything
-        -- over 20 per 0.1s (and can lock the remote ~15s). So in a clash, past
-        -- the cap, keep trickling ~20 blocks/s (every 3rd frame at 60 fps), at most 10 extra: the
+        -- queued block lands at once when it clears and NetRay times you out for
+        -- crossing the ~40/s / per-0.1s burst limit. So in a clash, past
+        -- the cap, keep trickling ~25 blocks/s (0.04s floor), at most 10 extra: the
         -- shield stays fresh if only replies are late, and a burst on recovery
         -- stays under the limit.
         if not clash or Clash.farRally or blocksInFlight >= cap + 10 or nowT - lastBlockSendTime < 0.04 then
