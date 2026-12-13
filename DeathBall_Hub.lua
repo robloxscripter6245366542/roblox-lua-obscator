@@ -630,38 +630,105 @@ local function getBallTargetState(ball)
     return "unknown"
 end
 
--- Perform the deflect by simulating the real Deflect input (M1).
--- Confirmed from the dump: Core.Inputs.Deflect binds Mouse = MouseButton1 on PC,
--- so a simulated M1 is the correct input (the button then fires DEFLECT_READY
--- through the game's own code — no raw remote).
+-- Perform the deflect by simulating the real Deflect input.
+-- Confirmed from the dump: Core.Inputs.Deflect binds Mouse = MouseButton1 (PC),
+-- ButtonR1 (gamepad), and a TOUCH button (mobile) — the on-screen "Deflect_Button"
+-- under PlayerGui.INPUT_BUTTONS.TouchFrame. On mobile there is NO mouse, so a
+-- simulated M1 does nothing; we must TAP the real Deflect button. We fire every
+-- channel so whichever one the device/executor actually honours lands; the server
+-- cooldown-gates deflects, so extra same-frame inputs are harmless.
 local VIM = safe(function() return game:GetService("VirtualInputManager") end)
--- IMPORTANT: fire EVERY available method each call. A pcall that doesn't error is
--- NOT proof the click landed — on some executors mouse1click is a silent no-op, so
--- returning on the first "ok" would never reach VIM and nothing would deflect.
--- Firing all channels means whichever one actually works on this executor lands;
--- the server cooldown-gates deflects, so the extra same-frame clicks are harmless.
+local UIS = safe(function() return game:GetService("UserInputService") end)
+-- Platform detection: mobile (touch, no mouse) vs PC vs console (gamepad, no
+-- touch/mouse). Mobile = the device has touch and no active mouse. This drives
+-- whether we tap the on-screen Deflect button (mobile) or click the mouse (PC).
+local function detectPlatform()
+    local touch  = UIS and UIS.TouchEnabled or false
+    local mouse  = UIS and UIS.MouseEnabled or false
+    local kbd    = UIS and UIS.KeyboardEnabled or false
+    local gamepad= UIS and UIS.GamepadEnabled or false
+    if touch and not mouse and not kbd then return "Mobile" end
+    if gamepad and not touch and not mouse then return "Console" end
+    if mouse or kbd then return "PC" end
+    return touch and "Mobile" or "PC"
+end
+local PLATFORM = detectPlatform()
+local IS_TOUCH = (PLATFORM == "Mobile")
+Compat.platform = PLATFORM
+
+-- Find (and cache) the on-screen Deflect button GuiObject. The game names the
+-- prefab "Deflect_Button"; we also accept any visible button whose name contains
+-- "deflect" under the INPUT_BUTTONS GUI, then fall back to a PlayerGui-wide scan.
+local _deflectBtn
+local function findDeflectButton()
+    if _deflectBtn and _deflectBtn.Parent then return _deflectBtn end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local roots = {}
+    local ib = pg:FindFirstChild("INPUT_BUTTONS")
+    if ib then roots[#roots + 1] = ib end
+    roots[#roots + 1] = pg
+    for _, root in ipairs(roots) do
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("GuiButton") or d:IsA("ImageLabel") or d:IsA("ImageButton") then
+                local n = string.lower(d.Name)
+                if (n == "deflect_button" or string.find(n, "deflect", 1, true))
+                   and d.Visible and d.AbsoluteSize.X > 4 then
+                    _deflectBtn = d
+                    return d
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Tap a GuiObject at its on-screen centre (touch + mouse, whichever the executor
+-- honours). Returns true if any tap method was invoked without error.
+local function tapGui(gui)
+    if not (gui and VIM) then return false end
+    local pos  = gui.AbsolutePosition
+    local size = gui.AbsoluteSize
+    local x = pos.X + size.X / 2
+    local y = pos.Y + size.Y / 2
+    local hit = false
+    -- touch tap (mobile) — try the common VIM touch signatures
+    if pcall(function() VIM:SendTouchEvent(1, 0, x, y); VIM:SendTouchEvent(1, 2, x, y) end) then
+        hit = true
+    end
+    -- mouse-at-pixel also lands on the GUI button in most environments
+    if pcall(function()
+        VIM:SendMouseButtonEvent(x, y, 0, true,  game, 1)
+        VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end) then hit = true end
+    return hit
+end
+
 -- Returns (ok, methodsCSV) where methodsCSV lists the channels that were invoked.
 local function doDeflect()
     local used = {}
-    -- 1) executor one-shot click (widest support, no coords, triggers UIS)
+    -- 0) MOBILE / primary: tap the real on-screen Deflect button at its position.
+    --    This is the correct path on touch devices and also works on PC.
+    local btn = findDeflectButton()
+    if btn and tapGui(btn) then used[#used + 1] = "deflect-button-tap" end
+    -- 1) executor one-shot click (PC; widest support, triggers UIS)
     if Compat.mouse1click then
         if pcall(Compat.mouse1click) then used[#used + 1] = "mouse1click" end
     end
-    -- 2) press/release pair
+    -- 2) press/release pair (PC)
     if Compat.mouse1press and Compat.mouse1release then
         if pcall(function() Compat.mouse1press(); Compat.mouse1release() end) then
             used[#used + 1] = "mouse1press/release"
         end
     end
-    -- 3) VirtualInputManager (full input pipeline). Click near the crosshair but
-    --    away from where the hub window usually sits, to reduce GUI-eaten clicks.
-    if VIM then
+    -- 3) VirtualInputManager mouse at screen centre (PC fallback)
+    if VIM and not IS_TOUCH then
         local vp = (Camera and Camera.ViewportSize) or Vector2.new(800, 600)
         local cx, cy = vp.X / 2, vp.Y * 0.5
         if pcall(function()
             VIM:SendMouseButtonEvent(cx, cy, 0, true,  game, 1)
             VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
-        end) then used[#used + 1] = "VirtualInputManager" end
+        end) then used[#used + 1] = "VIM-centre" end
     end
     if #used == 0 then return false, "none" end
     return true, table.concat(used, "+")
@@ -2027,15 +2094,16 @@ Button(Combat, { name = "🔻 Unload Hub", description = "Close the hub and undo
 Button(Combat, { name = "🧪 Test Parry (fire 1 deflect now)",
     description = "Fires one deflect this instant. If your character deflects, input works and the issue is detection/timing. If nothing happens, the input method doesn't reach the game on this executor.",
     callback = function()
+        local btn = findDeflectButton()
         local ok, method = doDeflect()
         if _G.__DBHub_Notify then
-            _G.__DBHub_Notify("Test Parry",
-                ok and ("Fired via: " .. method .. ". If your char didn't deflect, click away from the hub window and try again.")
-                   or  "No input method available on this executor (no mouse1click / VIM).", 5)
+            local btnInfo = btn and ("Deflect button FOUND (" .. btn.Name .. ")") or "Deflect button NOT found"
+            _G.__DBHub_Notify("Test Parry [" .. (Compat.platform or "?") .. "]",
+                (ok and ("Fired via: " .. method) or "No input method available") .. " | " .. btnInfo, 6)
         end
     end })
 Section(Combat, "Auto Parry")
-Toggle(Combat, { name = "Auto Parry", description = "Auto-deflect the ball (simulates real M1 input)",
+Toggle(Combat, { name = "Auto Parry", description = "Auto-deflect the ball (taps the real Deflect button on mobile / M1 on PC)",
     value = false, callback = function(v) Config.AutoParry = v end })
 Dropdown(Combat, { name = "Parry Mode", options = { "Smart", "Attribute", "Velocity", "Distance" },
     value = "Smart", callback = function(sel)
@@ -2336,8 +2404,10 @@ Section(Set, "Compatibility")
 do
     local c = Compat.caps
     local function yn(b) return b and "yes" or "no" end
-    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nAll features are always shown; any your executor can't support just won't do anything (no crash).")
-        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem),
+    local summary = ("Platform: %s   (deflect = %s)\nExecutor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nAll features are always shown; any your executor can't support just won't do anything (no crash).")
+        :format(Compat.platform or "?",
+                (Compat.platform == "Mobile") and "tap on-screen DEFLECT button" or "MouseButton1 click",
+                Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem),
                 GameAPI.available() and "resolved" or "not found (using heuristic)")
     Text(Set, { name = "Detected capabilities", title = "Detected capabilities",
         body = summary, content = summary })
