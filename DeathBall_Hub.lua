@@ -631,29 +631,40 @@ local function getBallTargetState(ball)
 end
 
 -- Perform the deflect by simulating the real Deflect input (M1).
--- Tries executor mouse helpers first, then VirtualInputManager.
+-- Confirmed from the dump: Core.Inputs.Deflect binds Mouse = MouseButton1 on PC,
+-- so a simulated M1 is the correct input (the button then fires DEFLECT_READY
+-- through the game's own code — no raw remote).
 local VIM = safe(function() return game:GetService("VirtualInputManager") end)
+-- IMPORTANT: fire EVERY available method each call. A pcall that doesn't error is
+-- NOT proof the click landed — on some executors mouse1click is a silent no-op, so
+-- returning on the first "ok" would never reach VIM and nothing would deflect.
+-- Firing all channels means whichever one actually works on this executor lands;
+-- the server cooldown-gates deflects, so the extra same-frame clicks are harmless.
+-- Returns (ok, methodsCSV) where methodsCSV lists the channels that were invoked.
 local function doDeflect()
+    local used = {}
     -- 1) executor one-shot click (widest support, no coords, triggers UIS)
     if Compat.mouse1click then
-        if pcall(Compat.mouse1click) then return true end
+        if pcall(Compat.mouse1click) then used[#used + 1] = "mouse1click" end
     end
     -- 2) press/release pair
     if Compat.mouse1press and Compat.mouse1release then
-        local ok = pcall(function() Compat.mouse1press(); Compat.mouse1release() end)
-        if ok then return true end
+        if pcall(function() Compat.mouse1press(); Compat.mouse1release() end) then
+            used[#used + 1] = "mouse1press/release"
+        end
     end
-    -- 3) VirtualInputManager at screen centre (ignores GUI-over-mouse issues)
+    -- 3) VirtualInputManager (full input pipeline). Click near the crosshair but
+    --    away from where the hub window usually sits, to reduce GUI-eaten clicks.
     if VIM then
         local vp = (Camera and Camera.ViewportSize) or Vector2.new(800, 600)
-        local cx, cy = vp.X / 2, vp.Y / 2
-        local ok = pcall(function()
+        local cx, cy = vp.X / 2, vp.Y * 0.5
+        if pcall(function()
             VIM:SendMouseButtonEvent(cx, cy, 0, true,  game, 1)
             VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
-        end)
-        if ok then return true end
+        end) then used[#used + 1] = "VirtualInputManager" end
     end
-    return false
+    if #used == 0 then return false, "none" end
+    return true, table.concat(used, "+")
 end
 
 -- Core decision: should we deflect this frame?
@@ -2013,6 +2024,16 @@ local Combat = Tab("Combat", 93364949241311)
 Section(Combat, "Hub")
 Button(Combat, { name = "🔻 Unload Hub", description = "Close the hub and undo all changes",
     callback = function() pcall(Unload) end })
+Button(Combat, { name = "🧪 Test Parry (fire 1 deflect now)",
+    description = "Fires one deflect this instant. If your character deflects, input works and the issue is detection/timing. If nothing happens, the input method doesn't reach the game on this executor.",
+    callback = function()
+        local ok, method = doDeflect()
+        if _G.__DBHub_Notify then
+            _G.__DBHub_Notify("Test Parry",
+                ok and ("Fired via: " .. method .. ". If your char didn't deflect, click away from the hub window and try again.")
+                   or  "No input method available on this executor (no mouse1click / VIM).", 5)
+        end
+    end })
 Section(Combat, "Auto Parry")
 Toggle(Combat, { name = "Auto Parry", description = "Auto-deflect the ball (simulates real M1 input)",
     value = false, callback = function(v) Config.AutoParry = v end })
