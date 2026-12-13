@@ -2109,20 +2109,14 @@ Toggle(EspTab, { name = "Ball Chams", description = "Solid see-through fill on t
 
 Section(EspTab, "Players")
 Toggle(EspTab, { name = "Player ESP", value = false, callback = function(v) Config.PlayerESP = v end })
--- Boxes / Names / Health / Distance / Tracers need the Drawing API. On an executor
--- without it these controls are REMOVED (not just disabled) — Highlight-based chams
--- below still work. Re-run on a Drawing-capable executor and they reappear.
-if hasDrawing then
-    Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
-    Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
-    Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
-    Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
-    Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
-else
-    Text(EspTab, { name = "Drawing not supported", title = "Drawing not supported",
-        body = ("%s has no Drawing API, so Boxes/Names/Health/Distance/Tracers are hidden. Highlight chams, Glow Ball Target and team color still work."):format(Compat.name),
-        content = "No Drawing API on this executor — overlay ESP hidden; Highlight chams still work." })
-end
+-- All controls are always shown. Boxes/Names/Health/Distance/Tracers use the
+-- Drawing API; on an executor without it they simply do nothing (the draw calls
+-- are pcall-guarded), but the toggles are no longer hidden.
+Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
+Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
+Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
+Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
+Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
 Toggle(EspTab, { name = "Highlight (Chams)", value = false, callback = function(v) Config.ESP_Highlight = v end })
 Toggle(EspTab, { name = "Glow Ball Target", description = "Red-glow whoever the ball is chasing",
     value = false, callback = function(v) Config.ESP_TargetGlow = v end })
@@ -2236,21 +2230,14 @@ Slider(FarmTab, { name = "Hop If Players Below", range = { 1, 12 }, increment = 
 Button(FarmTab, { name = "Hop Now", callback = function() pcall(hopServer) end })
 
 Section(FarmTab, "Multi-Client (Multi-Box)")
-if Compat.caps.FileSystem then
-    Text(FarmTab, { name = "Multi-client",
-        title = "Multi-client",
-        body  = "Farm with several of YOUR clients in one server. On the client that's already in a good server, press \"Share This Server\". On each other client (open the other accounts yourself — a script can't launch Roblox), press \"Join Shared Server\", or turn on Auto-Join so they follow automatically. Clients coordinate through a shared file, so they must be on the same PC / same executor folder.",
-        content = "Share one client's server, then Join (or Auto-Join) from your other clients so they all farm together." })
-    Button(FarmTab, { name = "Share This Server", callback = function() pcall(shareServer) end })
-    Button(FarmTab, { name = "Join Shared Server", callback = function() pcall(joinSharedServer) end })
-    Toggle(FarmTab, { name = "Auto-Join Shared", description = "Follow the shared server automatically when it changes",
-        value = false, callback = function(v) Config.MultiAutoJoin = v end })
-else
-    Text(FarmTab, { name = "Multi-client unavailable",
-        title = "Multi-client unavailable",
-        body  = ("%s doesn't expose writefile/readfile, so multi-client sync is hidden. Run the hub on an executor with filesystem support to use it."):format(Compat.name),
-        content = "No filesystem API on this executor — multi-client sync hidden." })
-end
+Text(FarmTab, { name = "Multi-client",
+    title = "Multi-client",
+    body  = "Farm with several of YOUR clients in one server. On the client that's already in a good server, press \"Share This Server\". On each other client (open the other accounts yourself — a script can't launch Roblox), press \"Join Shared Server\", or turn on Auto-Join so they follow automatically. Clients coordinate through a shared file, so they must be on the same PC / same executor folder (needs an executor with writefile/readfile).",
+    content = "Share one client's server, then Join (or Auto-Join) from your other clients so they all farm together. Needs filesystem support." })
+Button(FarmTab, { name = "Share This Server", callback = function() pcall(shareServer) end })
+Button(FarmTab, { name = "Join Shared Server", callback = function() pcall(joinSharedServer) end })
+Toggle(FarmTab, { name = "Auto-Join Shared", description = "Follow the shared server automatically when it changes",
+    value = false, callback = function(v) Config.MultiAutoJoin = v end })
 
 -- ── SKINS TAB ───────────────────────────────────────────────────────
 local Skins = Tab("Skins", 10723379683)
@@ -2320,7 +2307,7 @@ Section(Set, "Compatibility")
 do
     local c = Compat.caps
     local function yn(b) return b and "yes" or "no" end
-    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nFeatures your executor can't support are hidden from these tabs; re-run on another executor to pick up the rest.")
+    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nAll features are always shown; any your executor can't support just won't do anything (no crash).")
         :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem),
                 GameAPI.available() and "resolved" or "not found (using heuristic)")
     Text(Set, { name = "Detected capabilities", title = "Detected capabilities",
