@@ -316,7 +316,7 @@ local Config = {
     -- Misc
     AntiAFK            = true,
     ToggleUIKey        = Enum.KeyCode.RightShift,
-    PanicButton        = true,        -- show the small draggable kill pill (End key also unloads)
+    PanicButton        = false,       -- off: no on-screen kill pill (use Combat→Unload, End key, or Settings)
     Debug              = false,       -- live diagnostic HUD: what the hub sees (ball/vel/target)
 }
 
@@ -1913,6 +1913,14 @@ local function makeKillButton()
 end
 
 --// ═══════════════════════════  RAYFIELD GEN 2  ══════════════════════
+-- Secure mode (set BEFORE the library loads): Rayfield then loads no branded
+-- asset ids and serves icons through getcustomasset, which strips the Rayfield
+-- logo/branding shown on load, and it also makes no warn/print calls — a stealth
+-- win as well. Guarded so it can't break loading on an executor without getgenv.
+pcall(function()
+    local g = getgenv and getgenv()
+    if g then g.RAYFIELD_SECURE = true end
+end)
 local okUI, Rayfield = pcall(function()
     local src = Compat.httpGet("https://sirius.menu/gen2")
     if not src then error("no http") end
