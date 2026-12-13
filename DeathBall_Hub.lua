@@ -316,6 +316,8 @@ local Config = {
     -- Misc
     AntiAFK            = true,
     ToggleUIKey        = Enum.KeyCode.RightShift,
+    PanicButton        = true,        -- show the small draggable kill pill (End key also unloads)
+    Debug              = false,       -- live diagnostic HUD: what the hub sees (ball/vel/target)
 }
 
 --// ────────────────  PING-AWARE PARRY STATE/HELPERS  ─────────────────
@@ -330,38 +332,220 @@ local ParryState = {
     firedApproach= false, -- already handled this approach; wait for ball to leave
     approachBall = nil,   -- the ball instance of the current approach
     spamHolding  = false, -- manual parry key currently held (spam-on-hold)
+    ballTargetsMe= nil,   -- game's authoritative targeting (bool), nil if unknown
+    ballFromGame = false, -- true when ball came from CURRENT_ACTIVE_BALL (not heuristic)
 }
 
--- Is this instance plausibly the game ball?
+--// ──────────────────────────  GAME API BRIDGE  ──────────────────────
+-- Death Ball's own ball-cam and HUD markers read the active ball from
+-- ReplicatedStorage.Actions.CURRENT_ACTIVE_BALL (an Action = a replicated state
+-- object with :Get()/.Value/.Changed). The resolved ball object exposes .Object
+-- (its physical Model/Part), .Position/.CFrame/.LookVector, and the method
+-- :isTargettingLocalPlayer(). We READ that state — no remote is fired, so this is
+-- passive and safe (identical to what the game UI does) — to get the game's
+-- authoritative ball + targeting, and fall back to a workspace heuristic if the
+-- obfuscated module can't be resolved on this client/executor.
+local GameAPI = {}
+do
+    local RS = game:GetService("ReplicatedStorage")
+    local _actions, _tried = nil, false
+
+    -- Resolve (once, cached) the Actions module table.
+    local function actions()
+        if _actions ~= nil or _tried then return _actions end
+        _tried = true
+        local mod = RS:FindFirstChild("Actions")
+        if mod and mod:IsA("ModuleScript") then
+            _actions = safe(function() return require(mod) end) or nil
+        end
+        return _actions
+    end
+
+    -- Get the Action object registered under `name`, trying the common shapes.
+    local function actionObj(name)
+        local A = actions()
+        if not A then return nil end
+        local obj = safe(function() return A[name] end)
+        if obj ~= nil then return obj end
+        obj = safe(function() return A:Get(name) end)
+        if obj ~= nil then return obj end
+        -- some frameworks split into Client/Server tables
+        local client = safe(function() return A.Client end)
+        if type(client) == "table" or type(client) == "userdata" then
+            obj = safe(function() return client[name] end)
+            if obj ~= nil then return obj end
+        end
+        return nil
+    end
+
+    -- Read an Action object's current value across the common shapes.
+    local function actionValue(obj)
+        if obj == nil then return nil end
+        local tv = type(obj)
+        if tv ~= "table" and tv ~= "userdata" then return obj end  -- already a value
+        local v = safe(function() return obj:Get() end)
+        if v ~= nil then return v end
+        v = safe(function() return obj.Value end)
+        if v ~= nil then return v end
+        v = safe(function() return obj.Raw end)
+        if v ~= nil then return v end
+        return obj   -- maybe the object itself IS the ball wrapper
+    end
+
+    -- Resolve any ball-ish value (BasePart / Model / wrapped class / id) to a BasePart.
+    local function toPart(v, depth)
+        depth = depth or 0
+        if v == nil or depth > 4 then return nil end
+        local tv = typeof and typeof(v) or type(v)
+        if tv == "Instance" then
+            if v:IsA("BasePart") then return v end
+            if v:IsA("Model") then
+                return v.PrimaryPart
+                    or safe(function() return v:FindFirstChildWhichIsA("BasePart") end)
+            end
+            return safe(function() return v:FindFirstChildWhichIsA("BasePart", true) end)
+        end
+        if type(v) == "table" then
+            for _, key in ipairs({ "Object", "Instance", "Model", "Root", "Part", "Ball", "_model", "_object" }) do
+                local sub = safe(function() return v[key] end)
+                if sub ~= nil and sub ~= v then
+                    local p = toPart(sub, depth + 1)
+                    if p then return p end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Is this ball wrapper/value targeting the local player? Returns true/false, or
+    -- nil when the game gives us no target info (caller falls back to geometry).
+    local function targetsMe(v)
+        if type(v) == "table" then
+            local m = safe(function() return v.isTargettingLocalPlayer end)
+            if type(m) == "function" then
+                local ok1, r1 = pcall(m, v)      -- method form
+                if ok1 and type(r1) == "boolean" then return r1 end
+                local ok2, r2 = pcall(m)         -- plain-fn form
+                if ok2 and type(r2) == "boolean" then return r2 end
+            end
+            -- field named Target / CurrentTarget on the wrapper
+            for _, key in ipairs({ "Target", "CurrentTarget", "_target" }) do
+                local t = safe(function() return v[key] end)
+                if t ~= nil then
+                    local who = GameAPI.resolvePlayer(t)
+                    if who == LocalPlayer then return true end
+                    if who ~= nil then return false end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Resolve a player from a number(UserId)/string(name)/Instance.
+    function GameAPI.resolvePlayer(t)
+        if t == nil then return nil end
+        local tv = typeof and typeof(t) or type(t)
+        if tv == "number" then return Players:GetPlayerByUserId(t) end
+        if tv == "string" then
+            local p = Players:FindFirstChild(t)
+            return (p and p:IsA("Player")) and p or nil
+        end
+        if tv == "Instance" then
+            if t:IsA("Player") then return t end
+            return Players:GetPlayerFromCharacter(t)
+                or Players:GetPlayerFromCharacter(t.Parent)
+        end
+        return nil
+    end
+
+    -- Public: the game's authoritative active ball.
+    -- Returns part (BasePart or nil), targetsMe (bool or nil), raw (wrapper/value).
+    function GameAPI.activeBall()
+        local obj = actionObj("CURRENT_ACTIVE_BALL")
+        if obj == nil then return nil end
+        local val = actionValue(obj)
+        if val == nil then return nil end
+        local part = toPart(val)
+        if not part then return nil end
+        return part, targetsMe(val), val
+    end
+
+    function GameAPI.available()
+        return actions() ~= nil
+    end
+end
+
+-- Does any attribute name on this part look ball-ish (target/speed/ball/deflect)?
+local function hasBallAttr(inst)
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if not ok or type(attrs) ~= "table" then return false end
+    for k in pairs(attrs) do
+        local lk = string.lower(tostring(k))
+        if string.find(lk, "target", 1, true) or string.find(lk, "speed", 1, true)
+           or string.find(lk, "ball", 1, true) or string.find(lk, "deflect", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Is this instance plausibly the game ball? HEURISTIC (no reliance on a fixed
+-- name/attribute, since those vary): we accept a free-floating, reasonably small
+-- BasePart that is either named/attributed like a ball, a sphere, or simply the
+-- fast unanchored part that isn't a character/terrain/map piece.
 local function looksLikeBall(inst)
     if not inst or not inst:IsA("BasePart") then return false end
-    local n = inst.Name
-    if n == "Ball" or n == "TheDeathBall" or n == "GameBall" then return true end
-    -- attribute-based detection is the most robust (survives renames)
-    if inst:GetAttribute("TargetUserId") ~= nil
-       or inst:GetAttribute("Target") ~= nil
-       or inst:GetAttribute("Speed") ~= nil then
-        return true
-    end
+    if inst:IsDescendantOf(Workspace.Terrain) then return false end
+    -- exclude anything that belongs to a player's character
+    if Players:GetPlayerFromCharacter(inst.Parent) then return false end
+    local n = string.lower(inst.Name)
+    local named = string.find(n, "ball", 1, true) ~= nil
+    local attr  = hasBallAttr(inst)
+    if named or attr then return true end
+    -- geometry/motion fallback: small, unanchored, moving = probably the ball
+    local okSize, sz = pcall(function() return inst.Size end)
+    if not okSize then return false end
+    local maxAxis = math.max(sz.X, sz.Y, sz.Z)
+    if maxAxis > 12 then return false end                 -- too big to be the ball
+    if inst.Anchored then return false end
+    local v = safe(function() return inst.AssemblyLinearVelocity.Magnitude end) or 0
+    local isSphere = (inst:IsA("Part") and inst.Shape == Enum.PartType.Ball)
+                     or inst:FindFirstChildWhichIsA("SpecialMesh") ~= nil
+    if isSphere and v > 8 then return true end
+    if v > 40 then return true end                        -- a fast free part: treat as ball
     return false
 end
 
 -- Score a candidate ball so, if several exist, we pick the live/targeted one.
 local function ballScore(inst)
     local s = 0
-    if inst:GetAttribute("TargetUserId") ~= nil then s = s + 4 end
-    if inst:GetAttribute("Target") ~= nil then s = s + 2 end
-    if inst:GetAttribute("Speed") ~= nil then s = s + 1 end
+    if hasBallAttr(inst) then s = s + 4 end
+    local n = string.lower(inst.Name)
+    if string.find(n, "ball", 1, true) then s = s + 3 end
+    if inst:IsA("Part") and inst.Shape == Enum.PartType.Ball then s = s + 1 end
     local v = safe(function() return inst.AssemblyLinearVelocity.Magnitude end) or 0
-    if v > 5 then s = s + 1 end
-    if inst.Name == "Ball" or inst.Name == "TheDeathBall" then s = s + 2 end
+    if v > 5  then s = s + 1 end
+    if v > 40 then s = s + 2 end                          -- the live ball flies fast
     return s
 end
 
 -- Find (and cache) the active ball. Re-scans only when needed — cheap in loop.
 local function getBall()
+    -- 1) PREFERRED: the game's own authoritative active ball (passive read).
+    --    This is exact (no guessing) and also tells us if it targets us.
+    local gPart, gMine = GameAPI.activeBall()
+    if gPart and gPart.Parent then
+        ParryState.ball         = gPart
+        ParryState.ballTargetsMe = gMine          -- bool, or nil if game gave no info
+        ParryState.ballFromGame = true
+        ParryState.ballOk       = now()
+        return gPart
+    end
+
+    -- 2) FALLBACK: cached heuristic ball still valid?
     local cached = ParryState.ball
     if cached and cached.Parent and looksLikeBall(cached) then
+        ParryState.ballFromGame = false
         return cached
     end
     -- No valid cache: throttle the full workspace scan to ~4x/sec so we don't
@@ -377,33 +561,56 @@ local function getBall()
             if sc > bestScore then best, bestScore = d, sc end
         end
     end
-    ParryState.ball = best
+    ParryState.ball          = best
+    ParryState.ballTargetsMe = nil
+    ParryState.ballFromGame  = false
     return best
 end
 
--- Returns the player the ball is currently targeting (or nil).
+-- Resolve many shapes of "target" value into a Player.
+local function resolveToPlayer(v)
+    if v == nil then return nil end
+    local tv = typeof(v)
+    if tv == "number" then
+        return Players:GetPlayerByUserId(v)
+    elseif tv == "string" then
+        local p = Players:FindFirstChild(v)
+        return (p and p:IsA("Player")) and p or nil
+    elseif tv == "Instance" then
+        if v:IsA("Player") then return v end
+        return Players:GetPlayerFromCharacter(v) or Players:GetPlayerFromCharacter(v.Parent)
+    end
+    return nil
+end
+
+-- Returns the player the ball is currently targeting (or nil). Reads the real
+-- names from this game (CurrentTarget) plus common variants, then any attribute
+-- whose name contains "target", then a Target/CurrentTarget ObjectValue child.
 local function getBallTarget(ball)
     if not ball then return nil end
-    -- 1) TargetUserId attribute — the cleanest signal.
-    local uid = ball:GetAttribute("TargetUserId")
-    if type(uid) == "number" then
-        local p = Players:GetPlayerByUserId(uid)
+    for _, key in ipairs({ "CurrentTarget", "TargetUserId", "Target", "TargetPlayer", "TargetId" }) do
+        local p = resolveToPlayer(ball:GetAttribute(key))
         if p then return p end
     end
-    -- 2) Target attribute (name or instance).
-    local t = ball:GetAttribute("Target")
-    if type(t) == "string" then
-        local p = Players:FindFirstChild(t)
-        if p and p:IsA("Player") then return p end
-    elseif typeof(t) == "Instance" then
-        local p = Players:GetPlayerFromCharacter(t) or (t:IsA("Player") and t)
-        if p then return p end
+    -- fuzzy: any attribute whose name mentions "target"
+    local ok, attrs = pcall(function() return ball:GetAttributes() end)
+    if ok and type(attrs) == "table" then
+        for k, val in pairs(attrs) do
+            if string.find(string.lower(tostring(k)), "target", 1, true) then
+                local p = resolveToPlayer(val)
+                if p then return p end
+            end
+        end
     end
-    -- 3) A "Target" ObjectValue child, if the game exposes one.
-    local ov = ball:FindFirstChild("Target")
-    if ov and ov:IsA("ObjectValue") and ov.Value then
-        local p = Players:GetPlayerFromCharacter(ov.Value) or Players:GetPlayerFromCharacter(ov.Value.Parent)
-        if p then return p end
+    -- ObjectValue child named Target/CurrentTarget
+    for _, nm in ipairs({ "CurrentTarget", "Target" }) do
+        local ov = ball:FindFirstChild(nm)
+        if ov and ov:IsA("ObjectValue") and ov.Value then
+            local p = Players:GetPlayerFromCharacter(ov.Value)
+                   or Players:GetPlayerFromCharacter(ov.Value.Parent)
+                   or (ov.Value:IsA("Player") and ov.Value)
+            if p then return p end
+        end
     end
     return nil
 end
@@ -411,6 +618,12 @@ end
 -- Three-way target read so we can tell "aimed at someone else" (never parry a
 -- wall-bounce passing near me) apart from "no target info" (fall back to geometry).
 local function getBallTargetState(ball)
+    -- Trust the game's own targeting when the ball came from CURRENT_ACTIVE_BALL
+    -- (exact :isTargettingLocalPlayer() / .Target result).
+    if ParryState.ballFromGame and ball == ParryState.ball
+       and ParryState.ballTargetsMe ~= nil then
+        return ParryState.ballTargetsMe and "me" or "other"
+    end
     local t = getBallTarget(ball)
     if t == LocalPlayer then return "me" end
     if t ~= nil then return "other" end
@@ -710,6 +923,63 @@ end
 -- server re-validates every deflect). Rapid Parry replaces it: it just removes our
 -- own throttle and fires at the server's real cadence on genuine threats — no
 -- attribute tampering, nothing for the integrity check to see.
+
+-- ── DIAGNOSTIC HUD ──────────────────────────────────────────────────
+-- "Why won't it block?" is almost always (a) the ball isn't being detected or
+-- (b) threatInfo is gating it out. This loop surfaces exactly what the hub sees
+-- so the real values can be read off-screen and the detection tuned. Off by
+-- default; toggled from Settings → Debug.
+local function describePart(p)
+    local v  = safe(function() return p.AssemblyLinearVelocity.Magnitude end) or 0
+    local sz = safe(function() return p.Size end) or Vector3.zero
+    local shape = (p:IsA("Part") and p.Shape == Enum.PartType.Ball) and "sphere" or p.ClassName
+    local par = (p.Parent and p.Parent.Name) or "?"
+    return string.format("%s [%s/%s] v=%d max=%.1f", p.Name, par, shape, math.floor(v), math.max(sz.X, sz.Y, sz.Z))
+end
+local function startDebugLoop()
+    local L = Maid:loop()
+    local last = 0
+    Maid:conn(RunService.Heartbeat:Connect(function()
+        if not L.alive or not Config.Debug then return end
+        local t = now()
+        if t - last < 0.4 then return end
+        last = t
+        local notify = _G.__DBHub_Notify
+        if not notify then return end
+        local ball = getBall()
+        if ball then
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            local dist = hrp and (ball.Position - hrp.Position).Magnitude or -1
+            local tti  = threatInfo(ball)
+            local src = ParryState.ballFromGame and "GAME-API" or "heuristic"
+            local msg = string.format("[%s] %s | target=%s | dist=%d | threat=%s",
+                src, describePart(ball), getBallTargetState(ball), math.floor(dist),
+                tti and string.format("%.2fs", tti) or "NO")
+            notify("DBG: ball found", msg, 0.5)
+        else
+            -- No ball detected: list the fastest unanchored parts so the user can
+            -- tell me which one is actually the ball (name/parent), then I tune.
+            local cands = {}
+            for _, d in ipairs(Workspace:GetDescendants()) do
+                if d:IsA("BasePart") and not d.Anchored
+                   and not d:IsDescendantOf(Workspace.Terrain)
+                   and not Players:GetPlayerFromCharacter(d.Parent) then
+                    local v = safe(function() return d.AssemblyLinearVelocity.Magnitude end) or 0
+                    if v > 3 then cands[#cands + 1] = { p = d, v = v } end
+                end
+            end
+            table.sort(cands, function(a, b) return a.v > b.v end)
+            local api = GameAPI.available() and "Actions=OK" or "Actions=MISSING"
+            if #cands == 0 then
+                notify("DBG: no ball", "No moving parts found (round not started?). " .. api, 0.5)
+            else
+                local lines = {}
+                for i = 1, math.min(3, #cands) do lines[i] = describePart(cands[i].p) end
+                notify("DBG: no ball — top moving parts", api .. "  //  " .. table.concat(lines, "  //  "), 0.6)
+            end
+        end
+    end))
+end
 
 --// ═══════════════════════════════  ESP  ═════════════════════════════
 -- Drawing-based overlay (boxes/names/health/distance/tracers) + Highlight chams.
@@ -1583,15 +1853,17 @@ local function Unload()
     _G.__DBHub_Notify = nil
 end
 
---// ═══════════════════════  FLOATING KILL BUTTON  ════════════════════
+--// ═══════════════════════  PANIC / KILL PILL  ═══════════════════════
+-- A small, draggable, semi-transparent pill that unloads the hub (a panic
+-- button). It is NOT a bug — it's the kill switch. It can be hidden from the
+-- Settings tab, and the End key always unloads regardless.
 local function makeKillButton()
+    if not Config.PanicButton then return end
     local gui = Instance.new("ScreenGui")
     gui.Name = "DBHub_Kill"
     gui.ResetOnSpawn = false
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.DisplayOrder = 9999
-    -- Hide from the game's GUI scanners: prefer the executor hidden container,
-    -- and protect it from CoreGui enumeration where the executor supports it.
     pcall(function()
         gui.Parent = Compat.hiddenParent() or game:GetService("CoreGui")
     end)
@@ -1600,17 +1872,44 @@ local function makeKillButton()
     _G.__DBHub_KillGui = gui
 
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.fromOffset(104, 30)
-    btn.Position = UDim2.new(0.5, -52, 0, 6)
-    btn.BackgroundColor3 = Color3.fromRGB(190, 40, 40)
-    btn.Text = "DESTROY HUB"
-    btn.TextColor3 = Color3.new(1,1,1)
-    btn.Font = Enum.Font.GothamBold
+    btn.Size = UDim2.fromOffset(78, 24)
+    btn.Position = UDim2.new(0, 10, 0, 10)       -- top-left corner, out of the way
+    btn.BackgroundColor3 = Color3.fromRGB(150, 45, 45)
+    btn.BackgroundTransparency = 0.35
+    btn.Text = "⏻ Hub"
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamMedium
     btn.TextSize = 12
+    btn.AutoButtonColor = true
     btn.BorderSizePixel = 0
+    btn.Active = true
+    btn.Draggable = true                          -- legacy drag (works on all executors)
     btn.Parent = gui
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-    btn.MouseButton1Click:Connect(function() pcall(Unload) end)
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+
+    -- Click = unload. Manual drag via input (in case Draggable is ignored).
+    -- Both connections go through the Maid so Unload tears them down; the
+    -- InputChanged handler also self-noops if the pill was destroyed on toggle-off.
+    local dragging, dragStart, startPos
+    Maid:conn(btn.InputBegan:Connect(function(io)
+        if io.UserInputType == Enum.UserInputType.MouseButton1
+           or io.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; dragStart = io.Position; startPos = btn.Position
+            io.Changed:Connect(function()
+                if io.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end))
+    Maid:conn(UserInputService.InputChanged:Connect(function(io)
+        if not btn.Parent then return end           -- pill destroyed → ignore
+        if dragging and (io.UserInputType == Enum.UserInputType.MouseMovement
+           or io.UserInputType == Enum.UserInputType.Touch) then
+            local d = io.Position - dragStart
+            btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                                     startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+    Maid:conn(btn.MouseButton1Click:Connect(function() pcall(Unload) end))
 end
 
 --// ═══════════════════════════  RAYFIELD GEN 2  ══════════════════════
@@ -1626,6 +1925,7 @@ local function runHeadless(reason)
     makeKillButton()
     startParryLoop(); startESPLoop(); startMovementLoops(); startVisualLoops(); startAntiAFK()
     startCosmeticsLoop(); startFarmLoop(); startServerHopLoop(); startDodgeLoop(); startMultiJoinLoop()
+    startDebugLoop()
     if getgenv then
         local g = getgenv(); g.DeathBallHub_Loaded = true; g.DeathBallHub_Unload = Unload
     end
@@ -1702,6 +2002,9 @@ local KEY_CHOICES = { "E","Q","F","R","T","G","V","C","X","Z","LeftShift","Right
 
 -- ── COMBAT TAB ──────────────────────────────────────────────────────
 local Combat = Tab("Combat", 93364949241311)
+Section(Combat, "Hub")
+Button(Combat, { name = "🔻 Unload Hub", description = "Close the hub and undo all changes",
+    callback = function() pcall(Unload) end })
 Section(Combat, "Auto Parry")
 Toggle(Combat, { name = "Auto Parry", description = "Auto-deflect the ball (simulates real M1 input)",
     value = false, callback = function(v) Config.AutoParry = v end })
@@ -1806,20 +2109,14 @@ Toggle(EspTab, { name = "Ball Chams", description = "Solid see-through fill on t
 
 Section(EspTab, "Players")
 Toggle(EspTab, { name = "Player ESP", value = false, callback = function(v) Config.PlayerESP = v end })
--- Boxes / Names / Health / Distance / Tracers need the Drawing API. On an executor
--- without it these controls are REMOVED (not just disabled) — Highlight-based chams
--- below still work. Re-run on a Drawing-capable executor and they reappear.
-if hasDrawing then
-    Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
-    Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
-    Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
-    Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
-    Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
-else
-    Text(EspTab, { name = "Drawing not supported", title = "Drawing not supported",
-        body = ("%s has no Drawing API, so Boxes/Names/Health/Distance/Tracers are hidden. Highlight chams, Glow Ball Target and team color still work."):format(Compat.name),
-        content = "No Drawing API on this executor — overlay ESP hidden; Highlight chams still work." })
-end
+-- All controls are always shown. Boxes/Names/Health/Distance/Tracers use the
+-- Drawing API; on an executor without it they simply do nothing (the draw calls
+-- are pcall-guarded), but the toggles are no longer hidden.
+Toggle(EspTab, { name = "Boxes",    value = true,  callback = function(v) Config.ESP_Boxes = v end })
+Toggle(EspTab, { name = "Names",    value = true,  callback = function(v) Config.ESP_Names = v end })
+Toggle(EspTab, { name = "Health",   value = true,  callback = function(v) Config.ESP_Health = v end })
+Toggle(EspTab, { name = "Distance", value = true,  callback = function(v) Config.ESP_Distance = v end })
+Toggle(EspTab, { name = "Tracers",  value = false, callback = function(v) Config.ESP_Tracers = v end })
 Toggle(EspTab, { name = "Highlight (Chams)", value = false, callback = function(v) Config.ESP_Highlight = v end })
 Toggle(EspTab, { name = "Glow Ball Target", description = "Red-glow whoever the ball is chasing",
     value = false, callback = function(v) Config.ESP_TargetGlow = v end })
@@ -1933,21 +2230,14 @@ Slider(FarmTab, { name = "Hop If Players Below", range = { 1, 12 }, increment = 
 Button(FarmTab, { name = "Hop Now", callback = function() pcall(hopServer) end })
 
 Section(FarmTab, "Multi-Client (Multi-Box)")
-if Compat.caps.FileSystem then
-    Text(FarmTab, { name = "Multi-client",
-        title = "Multi-client",
-        body  = "Farm with several of YOUR clients in one server. On the client that's already in a good server, press \"Share This Server\". On each other client (open the other accounts yourself — a script can't launch Roblox), press \"Join Shared Server\", or turn on Auto-Join so they follow automatically. Clients coordinate through a shared file, so they must be on the same PC / same executor folder.",
-        content = "Share one client's server, then Join (or Auto-Join) from your other clients so they all farm together." })
-    Button(FarmTab, { name = "Share This Server", callback = function() pcall(shareServer) end })
-    Button(FarmTab, { name = "Join Shared Server", callback = function() pcall(joinSharedServer) end })
-    Toggle(FarmTab, { name = "Auto-Join Shared", description = "Follow the shared server automatically when it changes",
-        value = false, callback = function(v) Config.MultiAutoJoin = v end })
-else
-    Text(FarmTab, { name = "Multi-client unavailable",
-        title = "Multi-client unavailable",
-        body  = ("%s doesn't expose writefile/readfile, so multi-client sync is hidden. Run the hub on an executor with filesystem support to use it."):format(Compat.name),
-        content = "No filesystem API on this executor — multi-client sync hidden." })
-end
+Text(FarmTab, { name = "Multi-client",
+    title = "Multi-client",
+    body  = "Farm with several of YOUR clients in one server. On the client that's already in a good server, press \"Share This Server\". On each other client (open the other accounts yourself — a script can't launch Roblox), press \"Join Shared Server\", or turn on Auto-Join so they follow automatically. Clients coordinate through a shared file, so they must be on the same PC / same executor folder (needs an executor with writefile/readfile).",
+    content = "Share one client's server, then Join (or Auto-Join) from your other clients so they all farm together. Needs filesystem support." })
+Button(FarmTab, { name = "Share This Server", callback = function() pcall(shareServer) end })
+Button(FarmTab, { name = "Join Shared Server", callback = function() pcall(joinSharedServer) end })
+Toggle(FarmTab, { name = "Auto-Join Shared", description = "Follow the shared server automatically when it changes",
+    value = false, callback = function(v) Config.MultiAutoJoin = v end })
 
 -- ── SKINS TAB ───────────────────────────────────────────────────────
 local Skins = Tab("Skins", 10723379683)
@@ -1993,16 +2283,33 @@ Dropdown(Set, { name = "Toggle UI Key", options = KEY_CHOICES, value = "RightShi
         local kc = v and Enum.KeyCode[v]
         if kc then Config.ToggleUIKey = kc end
     end })
+Toggle(Set, { name = "Show Panic Pill", value = Config.PanicButton,
+    callback = function(v)
+        Config.PanicButton = v
+        if v then
+            if not (_G.__DBHub_KillGui and _G.__DBHub_KillGui.Parent) then
+                safe(makeKillButton)
+            end
+        else
+            safe(function()
+                if _G.__DBHub_KillGui then _G.__DBHub_KillGui:Destroy() end
+                _G.__DBHub_KillGui = nil
+            end)
+        end
+    end })
 Button(Set, { name = "Rejoin Server", callback = function()
     safe(function() game:GetService("TeleportService"):Teleport(game.PlaceId, LocalPlayer) end)
 end })
 Button(Set, { name = "Unload Hub", callback = function() pcall(Unload) end })
+Toggle(Set, { name = "Debug (why no block?)", value = false,
+    callback = function(v) Config.Debug = v end })
 Section(Set, "Compatibility")
 do
     local c = Compat.caps
     local function yn(b) return b and "yes" or "no" end
-    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nFeatures your executor can't support are hidden from these tabs; re-run on another executor to pick up the rest.")
-        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem))
+    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nAll features are always shown; any your executor can't support just won't do anything (no crash).")
+        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem),
+                GameAPI.available() and "resolved" or "not found (using heuristic)")
     Text(Set, { name = "Detected capabilities", title = "Detected capabilities",
         body = summary, content = summary })
 end
@@ -2010,8 +2317,8 @@ end
 Section(Set, "About")
 Text(Set, { name = "Death Ball Hub",
     title = "Death Ball Hub",
-    body = "Deflect = simulated real input (no honeypot remotes). Kill switch: End key, DESTROY button, or getgenv().DeathBallHub_Unload().",
-    content = "Deflect uses simulated real input. Kill switch: End key / DESTROY button / getgenv().DeathBallHub_Unload()." })
+    body = "Deflect = simulated real input (no honeypot remotes). Kill switch: End key, the small ⏻ Hub pill, Settings → Unload Hub, or getgenv().DeathBallHub_Unload().",
+    content = "Deflect uses simulated real input. Kill switch: End key / ⏻ Hub pill / Settings → Unload / getgenv().DeathBallHub_Unload()." })
 
 --// ══════════════════════════  GLOBAL KEYS  ══════════════════════════
 -- The parry loop reads ParryState.spamHolding to know when to spam-on-hold.
@@ -2055,6 +2362,7 @@ startFarmLoop()
 startServerHopLoop()
 startDodgeLoop()
 startMultiJoinLoop()
+startDebugLoop()
 
 if getgenv then
     local g = getgenv()
