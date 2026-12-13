@@ -639,7 +639,22 @@ end
 -- cooldown-gates deflects, so extra same-frame inputs are harmless.
 local VIM = safe(function() return game:GetService("VirtualInputManager") end)
 local UIS = safe(function() return game:GetService("UserInputService") end)
-local IS_TOUCH = (UIS and UIS.TouchEnabled and not UIS.MouseEnabled) or false
+-- Platform detection: mobile (touch, no mouse) vs PC vs console (gamepad, no
+-- touch/mouse). Mobile = the device has touch and no active mouse. This drives
+-- whether we tap the on-screen Deflect button (mobile) or click the mouse (PC).
+local function detectPlatform()
+    local touch  = UIS and UIS.TouchEnabled or false
+    local mouse  = UIS and UIS.MouseEnabled or false
+    local kbd    = UIS and UIS.KeyboardEnabled or false
+    local gamepad= UIS and UIS.GamepadEnabled or false
+    if touch and not mouse and not kbd then return "Mobile" end
+    if gamepad and not touch and not mouse then return "Console" end
+    if mouse or kbd then return "PC" end
+    return touch and "Mobile" or "PC"
+end
+local PLATFORM = detectPlatform()
+local IS_TOUCH = (PLATFORM == "Mobile")
+Compat.platform = PLATFORM
 
 -- Find (and cache) the on-screen Deflect button GuiObject. The game names the
 -- prefab "Deflect_Button"; we also accept any visible button whose name contains
@@ -2083,7 +2098,7 @@ Button(Combat, { name = "🧪 Test Parry (fire 1 deflect now)",
         local ok, method = doDeflect()
         if _G.__DBHub_Notify then
             local btnInfo = btn and ("Deflect button FOUND (" .. btn.Name .. ")") or "Deflect button NOT found"
-            _G.__DBHub_Notify("Test Parry",
+            _G.__DBHub_Notify("Test Parry [" .. (Compat.platform or "?") .. "]",
                 (ok and ("Fired via: " .. method) or "No input method available") .. " | " .. btnInfo, 6)
         end
     end })
@@ -2389,8 +2404,10 @@ Section(Set, "Compatibility")
 do
     local c = Compat.caps
     local function yn(b) return b and "yes" or "no" end
-    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nAll features are always shown; any your executor can't support just won't do anything (no crash).")
-        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem),
+    local summary = ("Platform: %s   (deflect = %s)\nExecutor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nAll features are always shown; any your executor can't support just won't do anything (no crash).")
+        :format(Compat.platform or "?",
+                (Compat.platform == "Mobile") and "tap on-screen DEFLECT button" or "MouseButton1 click",
+                Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem),
                 GameAPI.available() and "resolved" or "not found (using heuristic)")
     Text(Set, { name = "Detected capabilities", title = "Detected capabilities",
         body = summary, content = summary })
