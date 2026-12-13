@@ -170,6 +170,16 @@ do
     local activeWindow   -- Gen2 Notify lives on the window handle, not the library
 
     WindUI = {}
+    -- Where executors park protected GUIs: gethui() first, then CoreGui, then
+    -- PlayerGui. Exposed on WindUI (not a persistent main-chunk local) so the
+    -- window capture and the menu controls can both reach it.
+    function WindUI.getUIParent()
+        local parent
+        pcall(function() parent = gethui and gethui() end)
+        if not parent then pcall(function() parent = game:GetService("CoreGui") end) end
+        if not parent then pcall(function() parent = LocalPlayer:WaitForChild("PlayerGui", 5) end) end
+        return parent
+    end
     function WindUI:Notify(t)
         if not activeWindow then return end
         pcall(function()
@@ -180,6 +190,14 @@ do
     function WindUI:SetTheme() end
     function WindUI:CreateWindow(cfg)
         cfg = cfg or {}
+        -- Snapshot existing protected GUIs so we can tell which ScreenGui
+        -- Rayfield adds for this window: that handle drives our own minimise
+        -- button and transparency slider without depending on Gen2 internals.
+        local uiParent = WindUI.getUIParent()
+        local before = {}
+        if uiParent then
+            for _, g in ipairs(uiParent:GetChildren()) do before[g] = true end
+        end
         local rwin = Rayfield:CreateWindow({
             name = cfg.Title or "Menu",
             subtitle = cfg.Author or "",
@@ -189,13 +207,37 @@ do
         })
         if type(rwin) ~= "table" then return nil end
         activeWindow = rwin
+        -- The newly-added ScreenGui is Rayfield's root for this window.
+        local gui
+        if uiParent then
+            for _, g in ipairs(uiParent:GetChildren()) do
+                if not before[g] and g:IsA("ScreenGui") then gui = g break end
+            end
+        end
         local W = {}
+        W.Gui = gui
+        -- Re-find the root if it was captured late or re-parented.
+        function W:GetGui()
+            if W.Gui and W.Gui.Parent then return W.Gui end
+            local p = WindUI.getUIParent()
+            if p then
+                for _, g in ipairs(p:GetChildren()) do
+                    if g:IsA("ScreenGui") then
+                        local n = g.Name:lower()
+                        if n:find("rayfield") or n:find("sirius") or n:find("interface") then
+                            W.Gui = g return g
+                        end
+                    end
+                end
+            end
+            return W.Gui
+        end
         -- Gen2 icons take asset ids, not Lucide names, so the old string icons
         -- would just show nothing; drop them and rely on the tab label.
         function W:Tab(c) return wrapTab(rwin:CreateTab({ name = (c and c.Title) or "Tab" })) end
         function W:SetToggleKey() end              -- Gen2 has its own hide keybind
         function W:SetBackgroundTransparency() end -- Gen2 manages its own surface
-        function W:EditOpenButton() end            -- Gen2 has its own collapsed pill
+        function W:EditOpenButton() end            -- replaced by our own tiny button
         function W:SelectTab() end                 -- first visible tab opens itself
         function W:Destroy() pcall(function() rwin:Unload() end) end
         return W
@@ -849,6 +891,175 @@ local Tabs = {
 }
 pcall(function() Window:SelectTab(1) end)
 
+-- ============================================
+-- MENU CONTROLS: minimise button + transparency
+-- ============================================
+-- A tiny floating button opens/closes the whole menu (replacing the large Gen2
+-- header), and a transparency slider fades the entire window uniformly. Both
+-- operate directly on Rayfield's ScreenGui, so they work regardless of Gen2's
+-- internal element names.
+-- Everything below lives in a function frame (its own register space) and the
+-- few handles that must outlive setup are stored as fields on the existing
+-- `Window` table, so NO new persistent main-chunk local is added (the main
+-- chunk is already near Luau's 200-local ceiling).
+;(function()
+    -- ---- transparency engine -------------------------------------------------
+    local orig = setmetatable({}, { __mode = "k" })  -- GuiObject -> {prop = baseValue}
+    local props = { "BackgroundTransparency", "ImageTransparency", "TextTransparency", "TextStrokeTransparency" }
+    local currentFactor = 0
+
+    local function record(o)
+        local t = orig[o]
+        if t then return t end
+        t = {}
+        for _, p in ipairs(props) do
+            local ok, v = pcall(function() return o[p] end)
+            if ok and type(v) == "number" then t[p] = v end
+        end
+        orig[o] = t
+        return t
+    end
+
+    -- factor 0 = solid (original look); ~0.9 = nearly see-through. Each property
+    -- is faded from ITS OWN original toward 1, so already-translucent panels and
+    -- solid text fade in proportion and the look stays consistent.
+    function Window.MenuApply(factor)
+        currentFactor = math.clamp(tonumber(factor) or 0, 0, 0.9)
+        local gui = (Window.GetGui and Window:GetGui()) or Window.Gui
+        if not gui then return end
+        pcall(function()
+            for _, o in ipairs(gui:GetDescendants()) do
+                if o:IsA("GuiObject") then
+                    local t = record(o)
+                    for p, base in pairs(t) do
+                        pcall(function() o[p] = base + (1 - base) * currentFactor end)
+                    end
+                end
+            end
+        end)
+    end
+
+    -- Re-apply the fade twice a second: Gen2 builds a tab's contents only the
+    -- first time it is opened, so newly-created elements need the current
+    -- transparency too. Cheap, and only runs while a fade is actually set.
+    local acc = 0
+    track(RunService.Heartbeat:Connect(function(dt)
+        if destroyed then return end
+        acc = acc + dt
+        if acc < 0.5 then return end
+        acc = 0
+        if currentFactor > 0.001 then Window.MenuApply(currentFactor) end
+    end))
+
+    -- ---- strip Rayfield's own branding ---------------------------------------
+    -- Blank the "Rayfield / Interface Suite loaded" toast and any chrome label so
+    -- loading the hub doesn't flash someone else's name. Only matching TEXT is
+    -- blanked (never destroyed), so nothing breaks. The welcome toast appears a
+    -- beat after the window, so sweep for a few seconds.
+    task.spawn(function()
+        for _ = 1, 12 do
+            if destroyed then return end
+            local parent = WindUI.getUIParent()
+            if parent then
+                pcall(function()
+                    for _, o in ipairs(parent:GetDescendants()) do
+                        if o:IsA("TextLabel") or o:IsA("TextButton") then
+                            local ok, txt = pcall(function() return o.Text end)
+                            if ok and type(txt) == "string" and txt ~= "" then
+                                local low = txt:lower()
+                                if low:find("rayfield") or low:find("interface suite") or low:find("sirius") then
+                                    pcall(function() o.Text = "" end)
+                                end
+                            end
+                        end
+                    end
+                end)
+            end
+            task.wait(0.5)
+        end
+    end)
+
+    -- ---- tiny draggable open/close button ------------------------------------
+    -- Lives in its OWN ScreenGui so it stays on screen while the Rayfield window
+    -- is hidden (that is the whole point of it).
+    local menuOpen = true
+    local btnRef
+    function Window.MenuSetOpen(open)
+        menuOpen = open and true or false
+        local gui = (Window.GetGui and Window:GetGui()) or Window.Gui
+        if gui then pcall(function() gui.Enabled = menuOpen end) end
+        if btnRef then pcall(function() btnRef.Text = menuOpen and "\u{2715}" or "\u{2630}" end) end
+    end
+
+    pcall(function()
+        local UserInputService = game:GetService("UserInputService")
+        local parent = WindUI.getUIParent()
+        if not parent then return end
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "AnimeBallToggle"
+        sg.ResetOnSpawn = false
+        sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        sg.DisplayOrder = 99999
+        pcall(function() sg.IgnoreGuiInset = true end)
+
+        local btn = Instance.new("TextButton")
+        btn.Name = "Toggle"
+        btn.Size = UDim2.fromOffset(42, 42)
+        btn.Position = UDim2.new(0, 16, 0, 140)
+        btn.BackgroundColor3 = AccentRed
+        btn.BackgroundTransparency = 0.05
+        btn.AutoButtonColor = true
+        btn.Text = "\u{2715}"            -- shows ✕ while open, ☰ while closed
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        btn.TextScaled = true
+        btn.Font = Enum.Font.GothamBold
+        btn.BorderSizePixel = 0
+        btn.Parent = sg
+        btnRef = btn
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop = UDim.new(0, 9); pad.PaddingBottom = UDim.new(0, 9)
+        pad.PaddingLeft = UDim.new(0, 9); pad.PaddingRight = UDim.new(0, 9)
+        pad.Parent = btn
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = btn
+        local stroke = Instance.new("UIStroke")
+        stroke.Thickness = 2; stroke.Color = Gold; stroke.Transparency = 0.15
+        stroke.Parent = btn
+
+        -- Drag (mouse + touch) with a small threshold so a tap still clicks.
+        local dragging, moved, startPos, startInput
+        btn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging, moved = true, false
+                startPos, startInput = btn.Position, input.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.UserInputState.End then dragging = false end
+                end)
+            end
+        end)
+        track(UserInputService.InputChanged:Connect(function(input)
+            if not dragging then return end
+            if input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch then
+                local d = input.Position - startInput
+                if math.abs(d.X) + math.abs(d.Y) > 6 then moved = true end
+                btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                                         startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end))
+        btn.MouseButton1Click:Connect(function()
+            if moved then return end       -- that was a drag, not a tap
+            Window.MenuSetOpen(not menuOpen)
+        end)
+
+        sg.Parent = parent
+        Window.MenuGui = sg
+    end)
+end)()
+
 -- Live status paragraph handles, bundled into one table so the Heartbeat
 -- closure captures a single upvalue for all of them.
 local HUD = {}
@@ -918,6 +1129,23 @@ toggle(Tabs.Main, "GameAutoParry", "Game's Server Auto Parry (beta)",
     if GameAP.setEnabled then GameAP.setEnabled(v) end
 end)
 HUD.GameAP = paragraph(Tabs.Main, "Server Auto Parry", "Status: off")
+
+section(Tabs.Main, "Menu")
+slider(Tabs.Main, "MenuTransparency", "Menu Transparency",
+    "Fade the whole menu. 0% = solid, higher = more see-through",
+    0, 90, 5, setting("MenuTransparency", 0), function(v)
+        if Window.MenuApply then Window.MenuApply((tonumber(v) or 0) / 100) end
+    end)
+Tabs.Main:Button({
+    Title = "Minimise Menu",
+    Desc = "Hide the menu; re-open with the small round button (or Right-Ctrl)",
+    Callback = function()
+        if Window.MenuSetOpen then Window.MenuSetOpen(false) end
+    end,
+})
+-- Seed the fade from the saved value so it is applied on load, not only when
+-- the slider is next moved.
+pcall(function() if Window.MenuApply then Window.MenuApply(setting("MenuTransparency", 0) / 100) end end)
 
 section(Tabs.Main, "Quick Stats")
 HUD.QuickStats = paragraph(Tabs.Main, "Performance", "Loading...")
@@ -5432,8 +5660,9 @@ unloadScript = function()
     for _, conn in ipairs(highlightConns) do pcall(function() conn:Disconnect() end) end
     highlightConns = {}
 
-    -- Close the UI window.
+    -- Close the UI window and remove the floating minimise button.
     pcall(function() Window:Destroy() end)
+    pcall(function() if Window.MenuGui then Window.MenuGui:Destroy() end end)
 
     -- Release the global handle so a fresh load starts clean.
     if getgenv then
