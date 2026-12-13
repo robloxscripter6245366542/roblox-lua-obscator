@@ -1006,7 +1006,7 @@ pcall(function() Window:SelectTab(1) end)
         btn.Name = "Toggle"
         btn.Size = UDim2.fromOffset(42, 42)
         btn.Position = UDim2.new(0, 16, 0, 140)
-        btn.BackgroundColor3 = AccentRed
+        btn.BackgroundColor3 = Color3.fromRGB(45, 110, 255)  -- Rayfield cobalt blue
         btn.BackgroundTransparency = 0.05
         btn.AutoButtonColor = true
         btn.Text = "\u{2715}"            -- shows ✕ while open, ☰ while closed
@@ -1025,7 +1025,7 @@ pcall(function() Window:SelectTab(1) end)
         corner.CornerRadius = UDim.new(1, 0)
         corner.Parent = btn
         local stroke = Instance.new("UIStroke")
-        stroke.Thickness = 2; stroke.Color = Gold; stroke.Transparency = 0.15
+        stroke.Thickness = 2; stroke.Color = Color3.fromRGB(150, 190, 255); stroke.Transparency = 0.15  -- light-blue rim
         stroke.Parent = btn
 
         -- Drag (mouse + touch) with a small threshold so a tap still clicks.
