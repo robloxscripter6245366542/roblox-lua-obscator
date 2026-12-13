@@ -633,15 +633,17 @@ end
 -- Perform the deflect by simulating the real Deflect input (M1).
 -- Tries executor mouse helpers first, then VirtualInputManager.
 local VIM = safe(function() return game:GetService("VirtualInputManager") end)
+-- Returns (ok, methodName). Confirmed from the dump: Core.Inputs.Deflect binds
+-- Mouse = MouseButton1 on PC, so a simulated M1 is the correct input.
 local function doDeflect()
     -- 1) executor one-shot click (widest support, no coords, triggers UIS)
     if Compat.mouse1click then
-        if pcall(Compat.mouse1click) then return true end
+        if pcall(Compat.mouse1click) then return true, "mouse1click" end
     end
     -- 2) press/release pair
     if Compat.mouse1press and Compat.mouse1release then
         local ok = pcall(function() Compat.mouse1press(); Compat.mouse1release() end)
-        if ok then return true end
+        if ok then return true, "mouse1press/release" end
     end
     -- 3) VirtualInputManager at screen centre (ignores GUI-over-mouse issues)
     if VIM then
@@ -651,9 +653,9 @@ local function doDeflect()
             VIM:SendMouseButtonEvent(cx, cy, 0, true,  game, 1)
             VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
         end)
-        if ok then return true end
+        if ok then return true, "VirtualInputManager" end
     end
-    return false
+    return false, "none"
 end
 
 -- Core decision: should we deflect this frame?
@@ -2013,6 +2015,16 @@ local Combat = Tab("Combat", 93364949241311)
 Section(Combat, "Hub")
 Button(Combat, { name = "🔻 Unload Hub", description = "Close the hub and undo all changes",
     callback = function() pcall(Unload) end })
+Button(Combat, { name = "🧪 Test Parry (fire 1 deflect now)",
+    description = "Fires one deflect this instant. If your character deflects, input works and the issue is detection/timing. If nothing happens, the input method doesn't reach the game on this executor.",
+    callback = function()
+        local ok, method = doDeflect()
+        if _G.__DBHub_Notify then
+            _G.__DBHub_Notify("Test Parry",
+                ok and ("Fired via: " .. method .. ". If your char didn't deflect, click away from the hub window and try again.")
+                   or  "No input method available on this executor (no mouse1click / VIM).", 5)
+        end
+    end })
 Section(Combat, "Auto Parry")
 Toggle(Combat, { name = "Auto Parry", description = "Auto-deflect the ball (simulates real M1 input)",
     value = false, callback = function(v) Config.AutoParry = v end })
