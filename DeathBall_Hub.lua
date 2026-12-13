@@ -332,7 +332,148 @@ local ParryState = {
     firedApproach= false, -- already handled this approach; wait for ball to leave
     approachBall = nil,   -- the ball instance of the current approach
     spamHolding  = false, -- manual parry key currently held (spam-on-hold)
+    ballTargetsMe= nil,   -- game's authoritative targeting (bool), nil if unknown
+    ballFromGame = false, -- true when ball came from CURRENT_ACTIVE_BALL (not heuristic)
 }
+
+--// ──────────────────────────  GAME API BRIDGE  ──────────────────────
+-- Death Ball's own ball-cam and HUD markers read the active ball from
+-- ReplicatedStorage.Actions.CURRENT_ACTIVE_BALL (an Action = a replicated state
+-- object with :Get()/.Value/.Changed). The resolved ball object exposes .Object
+-- (its physical Model/Part), .Position/.CFrame/.LookVector, and the method
+-- :isTargettingLocalPlayer(). We READ that state — no remote is fired, so this is
+-- passive and safe (identical to what the game UI does) — to get the game's
+-- authoritative ball + targeting, and fall back to a workspace heuristic if the
+-- obfuscated module can't be resolved on this client/executor.
+local GameAPI = {}
+do
+    local RS = game:GetService("ReplicatedStorage")
+    local _actions, _tried = nil, false
+
+    -- Resolve (once, cached) the Actions module table.
+    local function actions()
+        if _actions ~= nil or _tried then return _actions end
+        _tried = true
+        local mod = RS:FindFirstChild("Actions")
+        if mod and mod:IsA("ModuleScript") then
+            _actions = safe(function() return require(mod) end) or nil
+        end
+        return _actions
+    end
+
+    -- Get the Action object registered under `name`, trying the common shapes.
+    local function actionObj(name)
+        local A = actions()
+        if not A then return nil end
+        local obj = safe(function() return A[name] end)
+        if obj ~= nil then return obj end
+        obj = safe(function() return A:Get(name) end)
+        if obj ~= nil then return obj end
+        -- some frameworks split into Client/Server tables
+        local client = safe(function() return A.Client end)
+        if type(client) == "table" or type(client) == "userdata" then
+            obj = safe(function() return client[name] end)
+            if obj ~= nil then return obj end
+        end
+        return nil
+    end
+
+    -- Read an Action object's current value across the common shapes.
+    local function actionValue(obj)
+        if obj == nil then return nil end
+        local tv = type(obj)
+        if tv ~= "table" and tv ~= "userdata" then return obj end  -- already a value
+        local v = safe(function() return obj:Get() end)
+        if v ~= nil then return v end
+        v = safe(function() return obj.Value end)
+        if v ~= nil then return v end
+        v = safe(function() return obj.Raw end)
+        if v ~= nil then return v end
+        return obj   -- maybe the object itself IS the ball wrapper
+    end
+
+    -- Resolve any ball-ish value (BasePart / Model / wrapped class / id) to a BasePart.
+    local function toPart(v, depth)
+        depth = depth or 0
+        if v == nil or depth > 4 then return nil end
+        local tv = typeof and typeof(v) or type(v)
+        if tv == "Instance" then
+            if v:IsA("BasePart") then return v end
+            if v:IsA("Model") then
+                return v.PrimaryPart
+                    or safe(function() return v:FindFirstChildWhichIsA("BasePart") end)
+            end
+            return safe(function() return v:FindFirstChildWhichIsA("BasePart", true) end)
+        end
+        if type(v) == "table" then
+            for _, key in ipairs({ "Object", "Instance", "Model", "Root", "Part", "Ball", "_model", "_object" }) do
+                local sub = safe(function() return v[key] end)
+                if sub ~= nil and sub ~= v then
+                    local p = toPart(sub, depth + 1)
+                    if p then return p end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Is this ball wrapper/value targeting the local player? Returns true/false, or
+    -- nil when the game gives us no target info (caller falls back to geometry).
+    local function targetsMe(v)
+        if type(v) == "table" then
+            local m = safe(function() return v.isTargettingLocalPlayer end)
+            if type(m) == "function" then
+                local ok1, r1 = pcall(m, v)      -- method form
+                if ok1 and type(r1) == "boolean" then return r1 end
+                local ok2, r2 = pcall(m)         -- plain-fn form
+                if ok2 and type(r2) == "boolean" then return r2 end
+            end
+            -- field named Target / CurrentTarget on the wrapper
+            for _, key in ipairs({ "Target", "CurrentTarget", "_target" }) do
+                local t = safe(function() return v[key] end)
+                if t ~= nil then
+                    local who = GameAPI.resolvePlayer(t)
+                    if who == LocalPlayer then return true end
+                    if who ~= nil then return false end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- Resolve a player from a number(UserId)/string(name)/Instance.
+    function GameAPI.resolvePlayer(t)
+        if t == nil then return nil end
+        local tv = typeof and typeof(t) or type(t)
+        if tv == "number" then return Players:GetPlayerByUserId(t) end
+        if tv == "string" then
+            local p = Players:FindFirstChild(t)
+            return (p and p:IsA("Player")) and p or nil
+        end
+        if tv == "Instance" then
+            if t:IsA("Player") then return t end
+            return Players:GetPlayerFromCharacter(t)
+                or Players:GetPlayerFromCharacter(t.Parent)
+        end
+        return nil
+    end
+
+    -- Public: the game's authoritative active ball.
+    -- Returns part (BasePart or nil), targetsMe (bool or nil), raw (wrapper/value).
+    function GameAPI.activeBall()
+        local obj = actionObj("CURRENT_ACTIVE_BALL")
+        if obj == nil then return nil end
+        local val = actionValue(obj)
+        if val == nil then return nil end
+        local part = toPart(val)
+        if not part then return nil end
+        return part, targetsMe(val), val
+    end
+
+    function GameAPI.available()
+        return actions() ~= nil
+    end
+end
 
 -- Does any attribute name on this part look ball-ish (target/speed/ball/deflect)?
 local function hasBallAttr(inst)
@@ -390,8 +531,21 @@ end
 
 -- Find (and cache) the active ball. Re-scans only when needed — cheap in loop.
 local function getBall()
+    -- 1) PREFERRED: the game's own authoritative active ball (passive read).
+    --    This is exact (no guessing) and also tells us if it targets us.
+    local gPart, gMine = GameAPI.activeBall()
+    if gPart and gPart.Parent then
+        ParryState.ball         = gPart
+        ParryState.ballTargetsMe = gMine          -- bool, or nil if game gave no info
+        ParryState.ballFromGame = true
+        ParryState.ballOk       = now()
+        return gPart
+    end
+
+    -- 2) FALLBACK: cached heuristic ball still valid?
     local cached = ParryState.ball
     if cached and cached.Parent and looksLikeBall(cached) then
+        ParryState.ballFromGame = false
         return cached
     end
     -- No valid cache: throttle the full workspace scan to ~4x/sec so we don't
@@ -407,7 +561,9 @@ local function getBall()
             if sc > bestScore then best, bestScore = d, sc end
         end
     end
-    ParryState.ball = best
+    ParryState.ball          = best
+    ParryState.ballTargetsMe = nil
+    ParryState.ballFromGame  = false
     return best
 end
 
@@ -462,6 +618,12 @@ end
 -- Three-way target read so we can tell "aimed at someone else" (never parry a
 -- wall-bounce passing near me) apart from "no target info" (fall back to geometry).
 local function getBallTargetState(ball)
+    -- Trust the game's own targeting when the ball came from CURRENT_ACTIVE_BALL
+    -- (exact :isTargettingLocalPlayer() / .Target result).
+    if ParryState.ballFromGame and ball == ParryState.ball
+       and ParryState.ballTargetsMe ~= nil then
+        return ParryState.ballTargetsMe and "me" or "other"
+    end
     local t = getBallTarget(ball)
     if t == LocalPlayer then return "me" end
     if t ~= nil then return "other" end
@@ -789,8 +951,9 @@ local function startDebugLoop()
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             local dist = hrp and (ball.Position - hrp.Position).Magnitude or -1
             local tti  = threatInfo(ball)
-            local msg = string.format("BALL %s | target=%s | dist=%d | threat=%s",
-                describePart(ball), getBallTargetState(ball), math.floor(dist),
+            local src = ParryState.ballFromGame and "GAME-API" or "heuristic"
+            local msg = string.format("[%s] %s | target=%s | dist=%d | threat=%s",
+                src, describePart(ball), getBallTargetState(ball), math.floor(dist),
                 tti and string.format("%.2fs", tti) or "NO")
             notify("DBG: ball found", msg, 0.5)
         else
@@ -806,12 +969,13 @@ local function startDebugLoop()
                 end
             end
             table.sort(cands, function(a, b) return a.v > b.v end)
+            local api = GameAPI.available() and "Actions=OK" or "Actions=MISSING"
             if #cands == 0 then
-                notify("DBG: no ball", "No moving parts found (round not started?).", 0.5)
+                notify("DBG: no ball", "No moving parts found (round not started?). " .. api, 0.5)
             else
                 local lines = {}
                 for i = 1, math.min(3, #cands) do lines[i] = describePart(cands[i].p) end
-                notify("DBG: no ball — top moving parts", table.concat(lines, "  //  "), 0.6)
+                notify("DBG: no ball — top moving parts", api .. "  //  " .. table.concat(lines, "  //  "), 0.6)
             end
         end
     end))
@@ -1838,6 +2002,9 @@ local KEY_CHOICES = { "E","Q","F","R","T","G","V","C","X","Z","LeftShift","Right
 
 -- ── COMBAT TAB ──────────────────────────────────────────────────────
 local Combat = Tab("Combat", 93364949241311)
+Section(Combat, "Hub")
+Button(Combat, { name = "🔻 Unload Hub", description = "Close the hub and undo all changes",
+    callback = function() pcall(Unload) end })
 Section(Combat, "Auto Parry")
 Toggle(Combat, { name = "Auto Parry", description = "Auto-deflect the ball (simulates real M1 input)",
     value = false, callback = function(v) Config.AutoParry = v end })
@@ -2153,8 +2320,9 @@ Section(Set, "Compatibility")
 do
     local c = Compat.caps
     local function yn(b) return b and "yes" or "no" end
-    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nFeatures your executor can't support are hidden from these tabs; re-run on another executor to pick up the rest.")
-        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem))
+    local summary = ("Executor: %s\nClick/parry: %s · Drawing ESP: %s · HTTP: %s · Teleport/hop: %s · Hidden GUI: %s · Multi-client FS: %s\nGame ball API (CURRENT_ACTIVE_BALL): %s\nFeatures your executor can't support are hidden from these tabs; re-run on another executor to pick up the rest.")
+        :format(Compat.name, yn(c.Click), yn(c.Drawing), yn(c.Http), yn(c.Teleport), yn(c.HiddenUI), yn(c.FileSystem),
+                GameAPI.available() and "resolved" or "not found (using heuristic)")
     Text(Set, { name = "Detected capabilities", title = "Detected capabilities",
         body = summary, content = summary })
 end
