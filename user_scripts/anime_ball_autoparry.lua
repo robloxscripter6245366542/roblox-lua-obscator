@@ -979,85 +979,8 @@ pcall(function() Window:SelectTab(1) end)
         end
     end)
 
-    -- ---- tiny draggable open/close button ------------------------------------
-    -- Lives in its OWN ScreenGui so it stays on screen while the Rayfield window
-    -- is hidden (that is the whole point of it).
-    local menuOpen = true
-    local btnRef
-    function Window.MenuSetOpen(open)
-        menuOpen = open and true or false
-        local gui = (Window.GetGui and Window:GetGui()) or Window.Gui
-        if gui then pcall(function() gui.Enabled = menuOpen end) end
-        if btnRef then pcall(function() btnRef.Text = menuOpen and "\u{2715}" or "\u{2630}" end) end
-    end
-
-    pcall(function()
-        local UserInputService = game:GetService("UserInputService")
-        local parent = WindUI.getUIParent()
-        if not parent then return end
-        local sg = Instance.new("ScreenGui")
-        sg.Name = "AnimeBallToggle"
-        sg.ResetOnSpawn = false
-        sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-        sg.DisplayOrder = 99999
-        pcall(function() sg.IgnoreGuiInset = true end)
-
-        local btn = Instance.new("TextButton")
-        btn.Name = "Toggle"
-        btn.Size = UDim2.fromOffset(42, 42)
-        btn.Position = UDim2.new(0, 16, 0, 140)
-        btn.BackgroundColor3 = Color3.fromRGB(45, 110, 255)  -- Rayfield cobalt blue
-        btn.BackgroundTransparency = 0.05
-        btn.AutoButtonColor = true
-        btn.Text = "\u{2715}"            -- shows ✕ while open, ☰ while closed
-        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-        btn.TextScaled = true
-        btn.Font = Enum.Font.GothamBold
-        btn.BorderSizePixel = 0
-        btn.Parent = sg
-        btnRef = btn
-
-        local pad = Instance.new("UIPadding")
-        pad.PaddingTop = UDim.new(0, 9); pad.PaddingBottom = UDim.new(0, 9)
-        pad.PaddingLeft = UDim.new(0, 9); pad.PaddingRight = UDim.new(0, 9)
-        pad.Parent = btn
-        local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(1, 0)
-        corner.Parent = btn
-        local stroke = Instance.new("UIStroke")
-        stroke.Thickness = 2; stroke.Color = Color3.fromRGB(150, 190, 255); stroke.Transparency = 0.15  -- light-blue rim
-        stroke.Parent = btn
-
-        -- Drag (mouse + touch) with a small threshold so a tap still clicks.
-        local dragging, moved, startPos, startInput
-        btn.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1
-                or input.UserInputType == Enum.UserInputType.Touch then
-                dragging, moved = true, false
-                startPos, startInput = btn.Position, input.Position
-                input.Changed:Connect(function()
-                    if input.UserInputState == Enum.UserInputState.End then dragging = false end
-                end)
-            end
-        end)
-        track(UserInputService.InputChanged:Connect(function(input)
-            if not dragging then return end
-            if input.UserInputType == Enum.UserInputType.MouseMovement
-                or input.UserInputType == Enum.UserInputType.Touch then
-                local d = input.Position - startInput
-                if math.abs(d.X) + math.abs(d.Y) > 6 then moved = true end
-                btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
-                                         startPos.Y.Scale, startPos.Y.Offset + d.Y)
-            end
-        end))
-        btn.MouseButton1Click:Connect(function()
-            if moved then return end       -- that was a drag, not a tap
-            Window.MenuSetOpen(not menuOpen)
-        end)
-
-        sg.Parent = parent
-        Window.MenuGui = sg
-    end)
+    -- (No custom floating toggle button: Rayfield's own hide keybind /
+    -- collapsed pill handles showing and hiding the window.)
 end)()
 
 -- Live status paragraph handles, bundled into one table so the Heartbeat
@@ -1136,13 +1059,6 @@ slider(Tabs.Main, "MenuTransparency", "Menu Transparency",
     0, 90, 5, setting("MenuTransparency", 0), function(v)
         if Window.MenuApply then Window.MenuApply((tonumber(v) or 0) / 100) end
     end)
-Tabs.Main:Button({
-    Title = "Minimise Menu",
-    Desc = "Hide the menu; re-open with the small round button (or Right-Ctrl)",
-    Callback = function()
-        if Window.MenuSetOpen then Window.MenuSetOpen(false) end
-    end,
-})
 -- Seed the fade from the saved value so it is applied on load, not only when
 -- the slider is next moved.
 pcall(function() if Window.MenuApply then Window.MenuApply(setting("MenuTransparency", 0) / 100) end end)
@@ -5660,9 +5576,8 @@ unloadScript = function()
     for _, conn in ipairs(highlightConns) do pcall(function() conn:Disconnect() end) end
     highlightConns = {}
 
-    -- Close the UI window and remove the floating minimise button.
+    -- Close the UI window.
     pcall(function() Window:Destroy() end)
-    pcall(function() if Window.MenuGui then Window.MenuGui:Destroy() end end)
 
     -- Release the global handle so a fresh load starts clean.
     if getgenv then
