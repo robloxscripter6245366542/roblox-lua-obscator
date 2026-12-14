@@ -41,6 +41,7 @@ local Players            = game:GetService("Players")
 local RunService         = game:GetService("RunService")
 local UserInputService   = game:GetService("UserInputService")
 local Workspace          = game:GetService("Workspace")
+local CollectionService  = game:GetService("CollectionService")
 local Lighting           = game:GetService("Lighting")
 local StarterGui         = game:GetService("StarterGui")
 local GuiService         = game:GetService("GuiService")
@@ -1574,8 +1575,10 @@ local Farm = {
     lastStep     = 0,       -- throttle the farm tick
     lastWander   = 0,
     walking      = false,
-    padCache     = nil,     -- cached pad part
+    padCache     = nil,     -- cached ReadyZone instance
     padCacheAt   = 0,
+    padSource    = nil,     -- how the zone was resolved (tag / lobby / name / heuristic / manual)
+    lastPadNote  = 0,       -- throttle the debug "walking to pad" notification
 }
 
 -- Are we alive and controllable?
@@ -1625,14 +1628,101 @@ local function scanFor(words, preferBlue)
     scanCache[key] = { part = best, at = now() }
     return best
 end
-local function findPad()
-    if typeof(Config.PadPosition) == "Vector3" then return nil, Config.PadPosition end
-    if Farm.padCache and Farm.padCache.Parent then return Farm.padCache, Farm.padCache.Position end
-    if now() - Farm.padCacheAt > 3 then
-        Farm.padCacheAt = now()
-        Farm.padCache = scanFor(PAD_WORDS, true)
+-- Resolve the centre world position of any instance: a BasePart, a Model (pivot
+-- or first part), or a container that holds parts. Returns Vector3 or nil.
+local function instancePos(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst.Position end
+    local okp, piv = pcall(function() return inst:GetPivot().Position end)
+    if inst:IsA("Model") then
+        local bp = inst:FindFirstChildWhichIsA("BasePart", true)
+        if bp then
+            if okp and typeof(piv) == "Vector3" then return piv end
+            return bp.Position
+        end
     end
-    if Farm.padCache then return Farm.padCache, Farm.padCache.Position end
+    local bp = inst:FindFirstChildWhichIsA("BasePart", true)
+    if bp then return bp.Position end
+    if okp and typeof(piv) == "Vector3" then return piv end
+    return nil
+end
+
+-- The queue / entry "blue area" in Death Ball is a ZonePlus zone the game tags
+-- "ReadyZone" (confirmed from the dump: workspace["New Lobby"].ReadyArea, with a
+-- BeamPart and the "EnterZoneToplay" label). You QUEUE simply by standing your
+-- character inside it — there is no button to press. We resolve it the way the
+-- game's own lobby code does: CollectionService tag first, then the named
+-- ReadyArea under the lobby folder, then a last-ditch name/colour heuristic.
+local READY_TAGS  = { "ReadyZone", "ReadyArea", "QueueZone", "PlayZone" }
+local LOBBY_NAMES = { "New Lobby", "Lobby", "MainLobby" }
+local READY_NAMES = { readyarea = true, readyzone = true, playarea = true, queuezone = true }
+
+local function findReadyZone()
+    local _, _, hrp = amAlive()
+    local myPos = hrp and hrp.Position
+    -- 1) CollectionService tag — exactly how the game finds it.
+    if CollectionService then
+        for _, tag in ipairs(READY_TAGS) do
+            local ok, tagged = pcall(function() return CollectionService:GetTagged(tag) end)
+            if ok and type(tagged) == "table" then
+                local best, bestD
+                for _, inst in ipairs(tagged) do
+                    local okd, inWs = pcall(function() return inst:IsDescendantOf(Workspace) end)
+                    if okd and inWs then
+                        local p = instancePos(inst)
+                        if p then
+                            local d = myPos and (p - myPos).Magnitude or 0
+                            if not bestD or d < bestD then best, bestD = inst, d end
+                        end
+                    end
+                end
+                if best then return best, "tag:" .. tag end
+            end
+        end
+    end
+    -- 2) A ReadyArea (etc.) under a known lobby folder.
+    for _, lob in ipairs(LOBBY_NAMES) do
+        local folder = Workspace:FindFirstChild(lob)
+        if folder then
+            for _, d in ipairs(folder:GetDescendants()) do
+                if READY_NAMES[string.lower(d.Name)] and instancePos(d) then
+                    return d, "lobby:" .. lob
+                end
+            end
+        end
+    end
+    -- 3) Anywhere in workspace, a part/model named exactly like a ready area.
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if READY_NAMES[string.lower(d.Name)] and instancePos(d) then
+            return d, "name"
+        end
+    end
+    return nil, nil
+end
+
+local function findPad()
+    if typeof(Config.PadPosition) == "Vector3" then
+        Farm.padSource = "manual"
+        return nil, Config.PadPosition
+    end
+    -- Serve a fresh cache for 3s (tag lookups are cheap but descendant scans aren't).
+    if Farm.padCache and Farm.padCache.Parent and (now() - Farm.padCacheAt) < 3 then
+        return Farm.padCache, instancePos(Farm.padCache)
+    end
+    Farm.padCacheAt = now()
+    local inst, src = findReadyZone()
+    if not inst then
+        inst, src = scanFor(PAD_WORDS, true), "heuristic"
+    end
+    if inst then
+        Farm.padCache, Farm.padSource = inst, src
+        return inst, instancePos(inst)
+    end
+    -- Keep the last known-good zone if we lost it transiently (e.g. mid-rebuild).
+    if Farm.padCache and Farm.padCache.Parent then
+        return Farm.padCache, instancePos(Farm.padCache)
+    end
+    Farm.padSource = nil
     return nil, nil
 end
 
@@ -1813,11 +1903,32 @@ local function startFarmLoop()
             end
         end
 
-        -- 4) Between rounds (no active ball): walk to the entry pad to re-queue.
+        -- 4) Between rounds (no active ball): walk INTO the ReadyZone to re-queue.
+        --    We aim for the exact centre (no jitter) so we reliably end up inside
+        --    the zone — standing in it is what actually queues you for the match.
         if Config.AutoFarm and Config.FarmWalkToPad and not inRound() then
-            local _, padPos = findPad()
+            local padInst, padPos = findPad()
             if padPos then
-                beginWalk(padPos, Config.FarmHumanize)
+                -- If we're already inside the zone, hold position (keep queued).
+                local inside = false
+                if hrp then
+                    local flat = (Vector3.new(padPos.X, hrp.Position.Y, padPos.Z) - hrp.Position).Magnitude
+                    local radius = 6
+                    if padInst and padInst:IsA("BasePart") then
+                        radius = math.max(padInst.Size.X, padInst.Size.Z) * 0.5 + 1
+                    end
+                    inside = flat <= radius
+                end
+                if not inside then beginWalk(padPos, false) end
+                if Config.Debug and _G.__DBHub_Notify and now() - (Farm.lastPadNote or 0) > 3 then
+                    Farm.lastPadNote = now()
+                    _G.__DBHub_Notify("Auto Farm",
+                        ("ReadyZone [%s] %s"):format(tostring(Farm.padSource or "?"),
+                            inside and "— standing inside (queued)" or "— walking in…"), 3)
+                end
+            elseif Config.Debug and _G.__DBHub_Notify and now() - (Farm.lastPadNote or 0) > 3 then
+                Farm.lastPadNote = now()
+                _G.__DBHub_Notify("Auto Farm", "No ReadyZone found (lobby not loaded?)", 3)
             end
             return
         end
@@ -2263,7 +2374,7 @@ Toggle(Vis, { name = "Remove Particles (FPS)", description = "Disable others' hi
 local FarmTab = Tab("Farm", 7733955511)
 Text(FarmTab, { name = "How the farm works",
     title = "How the farm works",
-    body  = "AFK autoplay. It parries incoming balls through the real input path (same as auto-parry), and between rounds it walks to the entry pad to re-queue. Movement uses Humanoid:MoveTo / pathfinding — no teleport-to-win, no protected remotes. Humanize adds small pauses and wander so it doesn't look like a frozen bot. If the pad isn't auto-found, stand on it and press \"Set Pad = My Position\".",
+    body  = "AFK autoplay. It parries incoming balls through the real input path (same as auto-parry), and between rounds it walks INTO the blue ReadyZone to re-queue (in Death Ball you queue just by standing in that zone — there's no button). The zone is found the way the game finds it: the 'ReadyZone' CollectionService tag, then workspace['New Lobby'].ReadyArea. Movement uses Humanoid:MoveTo / pathfinding — no teleport-to-win, no protected remotes. Use '🔎 Find ReadyZone (test)' to confirm detection. If it still can't find it, stand in the blue area and press 'Set Pad = My Position'.",
     content = "AFK autoplay: parries the round, then walks to the pad to re-queue. Real movement + real input only." })
 
 Section(FarmTab, "Auto Farm")
@@ -2286,7 +2397,25 @@ Button(FarmTab, { name = "Set Pad = My Position",
 Button(FarmTab, { name = "Clear Pad (auto-detect)",
     callback = function()
         Config.PadPosition = nil
+        Farm.padCache, Farm.padCacheAt = nil, 0
         if _G.__DBHub_Notify then _G.__DBHub_Notify("Farm", "Pad cleared — auto-detecting.", 3) end
+    end })
+Button(FarmTab, { name = "🔎 Find ReadyZone (test)",
+    description = "Locate the blue queue area now and report how it was found + distance",
+    callback = function()
+        Farm.padCache, Farm.padCacheAt = nil, 0     -- force a fresh resolve
+        local inst, pos = findPad()
+        if not pos then
+            if _G.__DBHub_Notify then _G.__DBHub_Notify("ReadyZone",
+                "NOT found. Are you in the lobby (not mid-match)? If you can see the blue area, stand on it and press 'Set Pad = My Position'.", 7) end
+            return
+        end
+        local _, hrp = getHum()
+        local dist = hrp and math.floor((pos - hrp.Position).Magnitude) or -1
+        local nm = (inst and inst.Name) or "manual point"
+        if _G.__DBHub_Notify then _G.__DBHub_Notify("ReadyZone",
+            ("FOUND [%s]  name=%s  dist=%dst. Enable Auto Farm to walk in."):format(
+                tostring(Farm.padSource or "?"), nm, dist), 7) end
     end })
 
 Section(FarmTab, "Boss Farm")
