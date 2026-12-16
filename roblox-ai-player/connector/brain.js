@@ -18,9 +18,12 @@ const memory = new Map(); // sessionId -> { mode, raceIdx, lastJump }
 
 function mem(sessionId) {
   let m = memory.get(sessionId);
-  if (!m) { m = { mode: "follow", raceIdx: 0, lastJump: 0 }; memory.set(sessionId, m); }
+  if (!m) { m = { mode: "follow", goal: null, raceIdx: 0, lastJump: 0, lastPlan: 0, planDue: false }; memory.set(sessionId, m); }
   return m;
 }
+
+// modes the LLM planner drives (decide() stays out of their way)
+const AUTO_MODES = { auto: true, explore: true, play: true };
 
 // Parse a free-text command from the human into a mode / one-shot action.
 // Commands (typed by the human as "/ai <cmd>" in game, or sent from a UI):
@@ -44,6 +47,7 @@ function parseCommand(session, text) {
   if (/^(stop|stay|wait|halt)\b/.test(lower)) { m.mode = "idle"; return [{ type: "stop" }]; }
   if (/^follow\b/.test(lower)) { m.mode = "follow"; return null; }
   if (/^race\b/.test(lower)) { m.mode = "race"; m.raceIdx = 0; return null; }
+  if (/^(play|win|beat|explore|auto|go)\b/.test(lower)) { m.mode = "auto"; m.goal = raw; m.planDue = true; return null; }
   if (/^jump\b/.test(lower)) return [{ type: "jump" }];
   if (/^touch\b/.test(lower)) return [{ type: "touch", match: rest("touch") }];
   if (/^click\b/.test(lower)) return [{ type: "clickGui", match: rest("click") }];
@@ -61,6 +65,10 @@ function decide(session, human, waypoints) {
   const humanPos = human && human.state && human.state.pos;
   const now = Date.now();
   const actions = [];
+
+  // in LLM-driven modes the planner sets targets; the client's own reflexes
+  // handle moment-to-moment movement, so the tick adds nothing here
+  if (AUTO_MODES[m.mode]) return [];
 
   // auto-jump if the client reported it is stuck
   if (self.stuck && now - m.lastJump > 1200) {
@@ -107,17 +115,22 @@ function decide(session, human, waypoints) {
 // Apply actions that only change the AI's standing mode (come/follow/race/stop)
 // to memory, and return the rest as one-shot actions to send to the client now.
 // `say` (from the LLM) becomes a chat action at the front.
-function applyActions(session, say, actions) {
+function applyActions(session, say, actions, goal) {
   const m = mem(session.id);
   const out = [];
+  if (goal) m.goal = goal;
   if (say) out.push({ type: "chat", text: say });
   for (const a of actions || []) {
     switch (a.type) {
       case "come": m.mode = "come"; break;
       case "follow": m.mode = "follow"; break;
       case "race": m.mode = "race"; m.raceIdx = 0; break;
+      case "auto": case "explore": case "play": m.mode = "auto"; break;
+      case "setGoal": if (a.goal) m.goal = a.goal; m.mode = "auto"; break;
       case "stop": m.mode = "idle"; out.push({ type: "stop" }); break;
-      case "moveTo": case "jump": case "touch": case "clickGui": case "fireRemote": case "chat":
+      // one-shot actions the Lua client performs directly
+      case "moveTo": case "jump": case "touch": case "clickGui": case "fireRemote":
+      case "prompt": case "click": case "sit": case "respawn": case "chat":
         out.push(a); break;
       default: break; // ignore unknown action types
     }
@@ -128,30 +141,45 @@ function applyActions(session, say, actions) {
 // Called when the AI hears a chat line. Uses the LLM if one is configured,
 // otherwise falls back to the rule-based "/ai <cmd>" parser. Returns the list
 // of actions to send to the Lua client now (mode changes are stored).
+function buildCtx(session, human, extra) {
+  const m = mem(session.id);
+  return Object.assign({
+    mode: m.mode, goal: m.goal,
+    humanName: human && human.username,
+    humanPos: human && human.state && human.state.pos,
+    state: session.state || {},
+    events: (session.events || []).slice(-6),
+    lastScriptResult: session.lastScriptResult || null,
+  }, extra || {});
+}
+
+function finish(session, out) {
+  const actions = applyActions(session, out.say, out.actions, out.goal);
+  if (out.script) {
+    session.scriptSeq = (session.scriptSeq || 0) + 1;
+    actions.push({ type: "runScript", id: session.scriptSeq, code: out.script });
+  }
+  return actions;
+}
+
+// AI heard a chat line — think about it (LLM) or fall back to a slash command.
 async function onChat(session, human, text, speaker, llm) {
   if (llm && llm.PROVIDER !== "none") {
-    const self = session.state || {};
-    const ctx = {
-      speaker, text,
-      youPos: self.pos,
-      humanName: human && human.username,
-      humanPos: human && human.state && human.state.pos,
-      nearbyParts: self.parts, buttons: self.buttons, nearbyPlayers: self.players,
-      lastScriptResult: session.lastScriptResult || null, // so it can fix a failed script
-    };
-    const out = await llm.think(ctx);
-    if (out) {
-      const actions = applyActions(session, out.say, out.actions);
-      if (out.script) {
-        session.scriptSeq = (session.scriptSeq || 0) + 1;
-        actions.push({ type: "runScript", id: session.scriptSeq, code: out.script });
-      }
-      return actions;
-    }
+    const out = await llm.think(buildCtx(session, human, { kind: "chat", speaker, text }));
+    if (out) return finish(session, out);
   }
-  // no LLM (or it errored): treat the text as a slash command
   const oneShots = parseCommand(session, text);
   return oneShots || [];
 }
 
-module.exports = { decide, parseCommand, applyActions, onChat, mem, memory, DIST };
+// Autonomous planning tick/event — only when the AI is in an LLM-driven mode.
+// Rate-limited by the caller; also fired on events (died/stuck/reachedTarget).
+async function plan(session, human, llm) {
+  const m = mem(session.id);
+  if (!AUTO_MODES[m.mode] || !llm || llm.PROVIDER === "none") return [];
+  const out = await llm.think(buildCtx(session, human, { kind: "plan" }));
+  if (out) return finish(session, out);
+  return [];
+}
+
+module.exports = { decide, parseCommand, applyActions, onChat, plan, mem, memory, DIST, AUTO_MODES };

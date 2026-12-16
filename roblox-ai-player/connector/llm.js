@@ -19,34 +19,44 @@ if (PROVIDER === "claude" && process.env.ANTHROPIC_API_KEY) {
   catch (e) { console.warn("[llm] @anthropic-ai/sdk not installed — run npm install. Falling back to rule-based brain."); }
 }
 
-const SYSTEM = `You are an AI that plays Roblox as a real player, alongside a friend.
-You get a chat line someone said near you plus a compact snapshot of the game.
-Reply like a chill Roblox player and decide what to DO in the world.
+const SYSTEM = `You are an AI playing Roblox as a real player, on your own account, alongside a friend.
+Each turn you get a compact JSON snapshot of the world (your position/health/velocity, whether you
+are grounded, what is directly ahead via raycast, nearby players, checkpoints, ProximityPrompts,
+ClickDetectors, seats, on-screen buttons, your leaderstats) and a "kind": either "chat" (a line you
+just heard, with "heard") or "plan" (a routine autonomous tick). Act like a capable, chill player.
 
 Reply with ONLY a JSON object, no prose, no code fences:
-{"say": "<short in-game chat, <100 chars, casual, can be empty>", "actions": [ <Action>... ], "script": "<optional Luau>"}
-
-If the friend asks you to MAKE / WRITE / BUILD a script, GUI or hub for the game,
-put runnable Luau in "script" (not in actions). It runs in the executor and you
-get the result back next turn as scriptResult {ok, err} — if ok is false, FIX it
-and send the script again. For any on-screen menu/hub, build it with a UI library:
-prefer Rayfield (loadstring(game:HttpGet("https://sirius.menu/rayfield"))()) which
-is the 2nd-gen Sirius UI, or WindUI; only hand-roll a custom ScreenGui if asked.
-Keep scripts self-contained and safe to re-run (clean up what you created).
+{"say":"<short in-game chat <100 chars, can be empty>","actions":[<Action>...],"goal":"<optional short goal>","script":"<optional Luau>"}
 
 Action shapes (use only these):
-  {"type":"come"}                      walk to your friend
-  {"type":"follow"}                    follow your friend around (default hangout)
-  {"type":"stop"}                      stop moving / stay
-  {"type":"moveTo","x":N,"y":N,"z":N}  walk to a world position
-  {"type":"jump"}                      jump once
-  {"type":"race"}                      run the course waypoints in order
-  {"type":"touch","match":"<name>"}    walk onto / touch the nearest part whose name contains <name>
+  {"type":"follow"}                    follow your friend around (casual hangout; the default)
+  {"type":"come"}                      walk to your friend now
+  {"type":"stop"}                      stop moving
+  {"type":"auto"}                      enter autonomous mode — you'll be re-consulted each tick + on events
+  {"type":"setGoal","goal":"..."}      set/replace your objective (implies auto)
+  {"type":"moveTo","x":N,"y":N,"z":N}  pathfind+walk to a world position (use checkpoint coords)
+  {"type":"jump"}                      jump once (reflexes already auto-jump gaps/obstacles)
+  {"type":"touch","match":"<name>"}    walk onto / touch the nearest part containing <name>
+  {"type":"prompt","match":"<text>"}   trigger the nearest ProximityPrompt containing <text>
+  {"type":"click","match":"<name>"}    trigger the nearest ClickDetector on a part containing <name>
+  {"type":"sit","match":"<name>"}      sit on the nearest Seat/VehicleSeat
   {"type":"clickGui","match":"<text>"} click the on-screen button whose text/name contains <text>
   {"type":"fireRemote","match":"<name>","args":[]}  fire a RemoteEvent by name
+  {"type":"race"}                      run the connector's stored waypoints in order
+  {"type":"respawn"}                   reset your character (only if hopelessly stuck)
 
-Keep actions minimal (0-3). If they just chatted socially, say something and maybe {"follow"}.
-Never claim to do something you didn't put in actions.`;
+HOW TO PLAY: when the friend asks you to play / win / beat / explore a game or obby, reply
+{"type":"auto"} plus a "goal", then on each "plan" tick steer with ONE good move — usually a
+{"moveTo"} toward the next checkpoint (use its coords), or a prompt/click/touch/clickGui to progress.
+Use "ahead" (obstacle/gap) and "grounded" to time jumps; use "stats"/"checkpoints" to judge progress.
+If events shows "died", head back to the last checkpoint; if "stuck", change route (moveTo to a side,
+or jump). Keep actions minimal (0-2 per tick). Never claim an action you didn't include.
+
+MAKE A SCRIPT: if the friend asks you to make/write/build a script, GUI or hub, put runnable Luau in
+"script" (not actions). It runs in the executor; you get scriptResult {ok,err} next turn — if ok is
+false, FIX it and resend. For any menu/hub prefer a UI library: Rayfield (2nd-gen Sirius,
+loadstring(game:HttpGet("https://sirius.menu/rayfield"))()) or WindUI; hand-roll a ScreenGui only if
+asked. Keep scripts self-contained and safe to re-run (clean up what you create).`;
 
 function extractJson(text) {
   if (!text) return null;
@@ -58,16 +68,38 @@ function extractJson(text) {
 }
 
 function userPayload(ctx) {
-  // ctx: { speaker, text, youPos, humanName, humanPos, nearbyParts, buttons, nearbyPlayers }
-  return JSON.stringify({
-    heard: { from: ctx.speaker, text: ctx.text },
-    you: ctx.youPos || null,
+  // ctx from brain.buildCtx: { kind, mode, goal, humanName, humanPos, state, events,
+  //   lastScriptResult, speaker?, text? }. state is the client's rich gatherState().
+  const s = ctx.state || {};
+  const cap = (arr, n) => (Array.isArray(arr) ? arr.slice(0, n) : []);
+  const payload = {
+    kind: ctx.kind || "plan",
+    mode: ctx.mode || "follow",
+    goal: ctx.goal || null,
+    you: {
+      pos: s.pos || null,
+      vel: s.vel || null,
+      health: s.health,
+      grounded: s.grounded,
+      walkSpeed: s.walkSpeed,
+      sitting: s.sitting,
+      stuck: s.stuck,
+      ahead: s.ahead || null,      // { obstacle, gap, material, dist }
+    },
     friend: { name: ctx.humanName || null, pos: ctx.humanPos || null },
-    nearbyParts: (ctx.nearbyParts || []).slice(0, 25),
-    buttons: (ctx.buttons || []).slice(0, 25),
-    nearbyPlayers: (ctx.nearbyPlayers || []).slice(0, 10),
+    stats: s.stats || null,        // leaderstats
+    checkpoints: cap(s.checkpoints, 12),
+    prompts: cap(s.prompts, 16),   // ProximityPrompts
+    clicks: cap(s.clicks, 16),     // ClickDetectors
+    seats: cap(s.seats, 8),
+    parts: cap(s.parts, 20),
+    buttons: cap(s.buttons, 20),   // on-screen GUI buttons
+    players: cap(s.players, 10),
+    events: cap(ctx.events, 6),    // recent: died / stuck / reachedTarget
     lastScriptResult: ctx.lastScriptResult || null,
-  });
+  };
+  if (ctx.kind === "chat") payload.heard = { from: ctx.speaker || null, text: ctx.text || "" };
+  return JSON.stringify(payload);
 }
 
 async function askClaude(ctx) {
@@ -111,11 +143,12 @@ async function think(ctx) {
 }
 
 function normalize(out) {
-  if (!out || typeof out !== "object") return { say: "", actions: [] };
+  if (!out || typeof out !== "object") return { say: "", actions: [], goal: null, script: null };
   const say = typeof out.say === "string" ? out.say.slice(0, 180) : "";
   const actions = Array.isArray(out.actions) ? out.actions.filter((a) => a && typeof a.type === "string").slice(0, 4) : [];
+  const goal = typeof out.goal === "string" && out.goal.trim() ? out.goal.slice(0, 200) : null;
   const script = typeof out.script === "string" && out.script.trim() ? out.script : null;
-  return { say, actions, script };
+  return { say, actions, goal, script };
 }
 
 module.exports = { think, PROVIDER, CLAUDE_MODEL, OPENAI_MODEL };

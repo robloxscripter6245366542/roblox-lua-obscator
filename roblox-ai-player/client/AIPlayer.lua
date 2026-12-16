@@ -2,23 +2,23 @@
 --
 --   loadstring(game:HttpGet("<raw url of this file>"))()
 --
--- It connects to your connector (server.js). Run it on TWO accounts in the
--- same Roblox server, with the same ROOM:
---   * ROLE = "human" on your main account  — it just shares who/where you are
---   * ROLE = "ai"    on a second account    — the connector's brain drives it
+-- An AI that actually plays Roblox with you. It perceives the world (raycasts,
+-- gaps, checkpoints, prompts, health), has fast local reflexes (auto-jump over
+-- obstacles/gaps, stuck recovery, obby traversal), and a brain in the connector
+-- (Claude / ChatGPT) that plans and talks. You just chat in game.
 --
--- You then just TALK in Roblox chat. The AI account hears you, the brain
--- (Claude / ChatGPT in the connector app) decides what to say and do, and this
--- script makes the AI chat back, walk, jump, touch pads, click buttons, race…
+-- Run on TWO accounts in the same server, same ROOM:
+--   * ROLE = "human" on your main account
+--   * ROLE = "ai"    on a second account (the brain drives it)
 --
 -- ToS note: automating a second account with an executor breaks Roblox's rules
 -- and can get both accounts banned. Use at your own risk.
 
 --========================== CONFIG ==========================--
-local CONNECTOR_URL = "ws://127.0.0.1:8080/ws" -- ws://host:port/ws  OR  http://host:port  (auto HTTP-poll fallback)
-local ROOM          = "myroom"                  -- same code on both accounts to pair them
-local ROLE          = "ai"                      -- "ai" on the bot account, "human" on yours
-local AI_NAME       = "Buddy"                    -- what the AI calls itself
+local CONNECTOR_URL = "ws://127.0.0.1:8080/ws" -- ws://host:port/ws OR http://host:port (auto HTTP fallback)
+local ROOM          = "myroom"
+local ROLE          = "ai"                      -- "ai" on the bot, "human" on you
+local AI_NAME       = "Buddy"
 --============================================================--
 
 local Players = game:GetService("Players")
@@ -27,16 +27,19 @@ local HttpService = game:GetService("HttpService")
 local Pathfinding = game:GetService("PathfindingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TextChatService = game:GetService("TextChatService")
-local VIM = game:FindService("VirtualInputManager") or (function() local ok,v=pcall(function() return game:GetService("VirtualInputManager") end) return ok and v or nil end)()
+local VIM = (function() local ok, v = pcall(function() return game:GetService("VirtualInputManager") end) return ok and v or nil end)()
 
 local LP = Players.LocalPlayer
 local function log(...) print("[AIPlayer]", ...) end
 local sendRaw = function(_) end -- set by the transport once connected
 
 -- executor helpers (all optional; guarded)
-local _firetouch = rawget(getfenv(), "firetouchinterest") or (fireclickdetector and nil)
-local _firesignal = rawget(getfenv(), "firesignal")
-local _getconns = rawget(getfenv(), "getconnections")
+local env = (getgenv and getgenv()) or getfenv()
+local _firetouch = rawget(env, "firetouchinterest")
+local _firesignal = rawget(env, "firesignal")
+local _getconns = rawget(env, "getconnections") or rawget(env, "get_signal_cons")
+local _fireprompt = rawget(env, "fireproximityprompt")
+local _fireclick = rawget(env, "fireclickdetector")
 
 --========================== CHARACTER ==========================--
 local function parts()
@@ -45,66 +48,123 @@ local function parts()
   return c, c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart")
 end
 
---========================== MOVEMENT ==========================--
-local target = nil         -- Vector3 we are walking toward (or nil)
-local targetPlayer = nil   -- player name to follow (updates target each tick)
-local followDist = 5
-local lastPos, lastMoveCheck, stuck = nil, 0, false
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local function walkStep()
+local function refreshFilter()
+  local list = {}
+  for _, p in ipairs(Players:GetPlayers()) do if p.Character then list[#list + 1] = p.Character end end
+  rayParams.FilterDescendantsInstances = list
+end
+
+--========================== MOVEMENT + REFLEXES ==========================--
+local target = nil         -- Vector3 we walk toward (or nil)
+local targetPlayer = nil   -- player name to follow
+local followDist = 6
+local lastJump, lastStrafe, stuckSince, lastProgress, lastDistToTarget = 0, 0, 0, 0, math.huge
+local stuck = false
+
+-- look ahead for an obstacle or a gap so we can jump in time
+local function senseAhead()
+  local _, _, hrp = parts()
+  if not hrp then return nil end
+  local look = hrp.CFrame.LookVector
+  local flatLook = Vector3.new(look.X, 0, look.Z)
+  if flatLook.Magnitude < 0.05 then return { obstacle = false, gap = false } end
+  flatLook = flatLook.Unit
+  local origin = hrp.Position
+  local obstacle = workspace:Raycast(origin - Vector3.new(0, 1.5, 0), flatLook * 4.5, rayParams)
+  -- gap: no floor a few studs ahead
+  local aheadDown = workspace:Raycast(origin + flatLook * 5 + Vector3.new(0, 1, 0), Vector3.new(0, -14, 0), rayParams)
+  return { obstacle = obstacle ~= nil, gap = aheadDown == nil, flatLook = flatLook }
+end
+
+local function grounded(hum)
+  return hum and hum.FloorMaterial ~= Enum.Material.Air
+end
+
+local function doJump(hum)
+  if os.clock() - lastJump > 0.5 then hum.Jump = true lastJump = os.clock() end
+end
+
+-- the per-frame controller: walk toward target with reflexes
+local function navigate()
   local _, hum, hrp = parts()
-  if not hum or not hrp then return end
-  -- following: keep retargeting the player's position
+  if not hum or not hrp or hum.Health <= 0 then return end
+
   if targetPlayer then
     local p = Players:FindFirstChild(targetPlayer)
     local ohrp = p and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
     if ohrp then target = ohrp.Position end
   end
   if not target then return end
-  local flat = Vector3.new(target.X, hrp.Position.Y, target.Z)
-  local dist = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(target.X, 0, target.Z)).Magnitude
-  if targetPlayer and dist <= followDist then
-    -- close enough to a followed player: idle
+
+  local here = Vector3.new(hrp.Position.X, 0, hrp.Position.Z)
+  local goal = Vector3.new(target.X, 0, target.Z)
+  local dist = (here - goal).Magnitude
+
+  -- arrived?
+  if targetPlayer then
+    if dist <= followDist then return end
+  elseif dist < 3.5 then
+    target = nil
+    stuckSince = 0
+    sendRaw({ type = "event", event = "reachedTarget" })
     return
   end
-  if dist < 3 and not targetPlayer then target = nil return end
-  hum:MoveTo(flat)
-end
 
--- stuck detection -> report upward so the brain can tell us to jump
-local function updateStuck()
-  local _, _, hrp = parts()
-  if not hrp then stuck = false return end
-  if target and lastPos then
-    if (hrp.Position - lastPos).Magnitude < 1 then stuck = true else stuck = false end
-  else
-    stuck = false
+  hum:MoveTo(Vector3.new(target.X, hrp.Position.Y, target.Z))
+
+  -- reflex: jump over obstacles and gaps while grounded
+  if grounded(hum) then
+    local s = senseAhead()
+    if s and (s.obstacle or s.gap) then doJump(hum) end
   end
-  lastPos = hrp.Position
+
+  -- stuck detection + recovery
+  if dist < lastDistToTarget - 0.25 then
+    lastProgress = os.clock()
+    stuck = false
+  elseif os.clock() - lastProgress > 1.2 then
+    stuck = true
+    if grounded(hum) then doJump(hum) end
+    -- strafe sideways to get around whatever's blocking
+    if os.clock() - lastStrafe > 0.8 then
+      lastStrafe = os.clock()
+      local side = (os.clock() % 1.6 < 0.8) and 1 or -1
+      local right = hrp.CFrame.RightVector * (6 * side)
+      hum:MoveTo(hrp.Position + right)
+    end
+  end
+  lastDistToTarget = dist
 end
 
--- pathfind for one-shot moveTo over obstacles (best-effort; falls back to direct)
+-- pathfind for one-shot moveTo over complex terrain (best-effort; falls back)
 local function pathTo(dest)
   local _, hum, hrp = parts()
   if not hum or not hrp then return end
   local ok, path = pcall(function()
-    local p = Pathfinding:CreatePath({ AgentCanJump = true, AgentRadius = 2, AgentHeight = 5 })
+    local p = Pathfinding:CreatePath({ AgentCanJump = true, AgentRadius = 2, AgentHeight = 5, WaypointSpacing = 4 })
     p:ComputeAsync(hrp.Position, dest)
     return p
   end)
   if ok and path and path.Status == Enum.PathStatus.Success then
+    targetPlayer = nil
     for _, wp in ipairs(path:GetWaypoints()) do
       if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-      hum:MoveTo(wp.Position)
-      local reached = hum.MoveToFinished:Wait()
-      if reached == false then break end
+      target = wp.Position
+      local t0 = os.clock()
+      repeat task.wait(0.1) local _, _, h = parts()
+      until not h or (Vector3.new(h.Position.X,0,h.Position.Z) - Vector3.new(wp.Position.X,0,wp.Position.Z)).Magnitude < 5 or os.clock() - t0 > 4
     end
+    target = nil
   else
+    targetPlayer = nil
     target = dest
   end
 end
 
---========================== ACTIONS ==========================--
+--========================== INTERACTION ==========================--
 local function say(text)
   if not text or text == "" then return end
   pcall(function()
@@ -120,27 +180,32 @@ local function say(text)
   end)
 end
 
-local function findPartByName(matchStr)
+local function nearestMatch(className, matchStr, isA)
   matchStr = string.lower(matchStr or "")
   local _, _, hrp = parts()
   local best, bestD = nil, math.huge
   for _, d in ipairs(workspace:GetDescendants()) do
-    if d:IsA("BasePart") and string.find(string.lower(d.Name), matchStr, 1, true) then
-      local dd = hrp and (d.Position - hrp.Position).Magnitude or 0
-      if dd < bestD then best, bestD = d, dd end
+    local ok = isA and d:IsA(className) or d.ClassName == className
+    if ok then
+      local nm = string.lower(d.Name)
+      if matchStr == "" or string.find(nm, matchStr, 1, true) then
+        local ref = d:IsA("BasePart") and d or (d.Parent and d.Parent:IsA("BasePart") and d.Parent) or nil
+        local dd = (hrp and ref) and (ref.Position - hrp.Position).Magnitude or 0
+        if dd < bestD then best, bestD = d, dd end
+      end
     end
   end
   return best
 end
 
 local function touchPart(matchStr)
-  local part = findPartByName(matchStr)
+  local part = nearestMatch("BasePart", matchStr, true)
   local _, _, hrp = parts()
   if not part or not hrp then return end
   if _firetouch then
     pcall(function() _firetouch(hrp, part, 0); task.wait(0.05); _firetouch(hrp, part, 1) end)
   else
-    pathTo(part.Position) -- no executor touch fn: just walk onto it
+    task.spawn(pathTo, part.Position)
   end
 end
 
@@ -152,9 +217,7 @@ local function findButton(matchStr)
     if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
       local name = string.lower(d.Name)
       local txt = d:IsA("TextButton") and string.lower(d.Text) or ""
-      if string.find(name, matchStr, 1, true) or (txt ~= "" and string.find(txt, matchStr, 1, true)) then
-        return d
-      end
+      if string.find(name, matchStr, 1, true) or (txt ~= "" and string.find(txt, matchStr, 1, true)) then return d end
     end
   end
   return nil
@@ -163,28 +226,20 @@ end
 local function clickButton(matchStr)
   local btn = findButton(matchStr)
   if not btn then return end
-  -- 1) fire the signal directly (best on executors)
   if _firesignal then
     pcall(function() _firesignal(btn.MouseButton1Click) end)
     pcall(function() _firesignal(btn.Activated) end)
     return
   end
-  -- 2) fire existing connections
   if _getconns then
-    local ok = pcall(function()
-      for _, c in ipairs(_getconns(btn.MouseButton1Click)) do c:Fire() end
-    end)
+    local ok = pcall(function() for _, c in ipairs(_getconns(btn.MouseButton1Click)) do c:Fire() end end)
     if ok then return end
   end
-  -- 3) synthesize a real mouse click at the button's centre
   if VIM then
-    local pos = btn.AbsolutePosition
-    local size = btn.AbsoluteSize
-    local x = pos.X + size.X / 2
-    local y = pos.Y + size.Y / 2 + 36 -- approx GUI inset
+    local pos, size = btn.AbsolutePosition, btn.AbsoluteSize
+    local x, y = pos.X + size.X / 2, pos.Y + size.Y / 2 + 36
     pcall(function()
-      VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
-      task.wait(0.05)
+      VIM:SendMouseButtonEvent(x, y, 0, true, game, 0); task.wait(0.05)
       VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
     end)
   end
@@ -195,27 +250,40 @@ local function fireRemote(matchStr, args)
   for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
     if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) and string.find(string.lower(d.Name), matchStr, 1, true) then
       pcall(function()
-        if d:IsA("RemoteEvent") then d:FireServer(table.unpack(args or {}))
-        else d:InvokeServer(table.unpack(args or {})) end
+        if d:IsA("RemoteEvent") then d:FireServer(table.unpack(args or {})) else d:InvokeServer(table.unpack(args or {})) end
       end)
       return
     end
   end
 end
 
--- run a script the brain wrote, in the executor, and report the result back so
--- the brain can fix it. This is how the AI "makes scripts for the game + tests".
+local function useProximityPrompt(matchStr)
+  local prompt = nearestMatch("ProximityPrompt", matchStr, true)
+  if not prompt then return end
+  if _fireprompt then pcall(_fireprompt, prompt, 0)
+  else local pp = prompt.Parent if pp and pp:IsA("BasePart") then task.spawn(pathTo, pp.Position) end end
+end
+
+local function useClickDetector(matchStr)
+  local cd = nearestMatch("ClickDetector", matchStr, true)
+  if not cd then return end
+  if _fireclick then pcall(_fireclick, cd, 1)
+  else local pp = cd.Parent if pp and pp:IsA("BasePart") then task.spawn(pathTo, pp.Position) end end
+end
+
+local function sitOn(matchStr)
+  local seat = nearestMatch("Seat", matchStr, true) or nearestMatch("VehicleSeat", matchStr, true)
+  if seat then task.spawn(pathTo, seat.Position) end
+end
+
+-- run a script the brain wrote, in the executor, and report the result back
 local function runGenScript(code, id)
   if type(code) ~= "string" or code == "" then return end
   if type(loadstring) ~= "function" then
-    sendRaw({ type = "scriptResult", id = id, ok = false, err = "no loadstring in this executor" })
-    return
+    sendRaw({ type = "scriptResult", id = id, ok = false, err = "no loadstring in this executor" }) return
   end
   local chunk, compileErr = loadstring(code)
-  if not chunk then
-    sendRaw({ type = "scriptResult", id = id, ok = false, err = "compile: " .. tostring(compileErr) })
-    return
-  end
+  if not chunk then sendRaw({ type = "scriptResult", id = id, ok = false, err = "compile: " .. tostring(compileErr) }) return end
   task.spawn(function()
     local ok, err = pcall(chunk)
     sendRaw({ type = "scriptResult", id = id, ok = ok, err = ok and nil or tostring(err) })
@@ -225,59 +293,87 @@ end
 
 local function execute(a)
   if type(a) ~= "table" or not a.type then return end
-  if a.type == "chat" then say(a.text)
-  elseif a.type == "runScript" then runGenScript(a.code, a.id)
-  elseif a.type == "jump" then local _, hum = parts() if hum then hum.Jump = true end
-  elseif a.type == "stop" then target = nil targetPlayer = nil
-  elseif a.type == "moveTo" then targetPlayer = nil task.spawn(pathTo, Vector3.new(a.x, a.y, a.z))
-  elseif a.type == "follow" then targetPlayer = a.target or targetPlayer followDist = a.distance or followDist
-  elseif a.type == "touch" then touchPart(a.match)
-  elseif a.type == "clickGui" then clickButton(a.match)
-  elseif a.type == "fireRemote" then fireRemote(a.match, a.args)
+  local t = a.type
+  if t == "chat" then say(a.text)
+  elseif t == "runScript" then runGenScript(a.code, a.id)
+  elseif t == "jump" then local _, hum = parts() if hum then hum.Jump = true end
+  elseif t == "stop" then target = nil targetPlayer = nil
+  elseif t == "moveTo" then task.spawn(pathTo, Vector3.new(a.x, a.y, a.z))
+  elseif t == "follow" then targetPlayer = a.target or targetPlayer followDist = a.distance or followDist
+  elseif t == "touch" then touchPart(a.match)
+  elseif t == "clickGui" then clickButton(a.match)
+  elseif t == "fireRemote" then fireRemote(a.match, a.args)
+  elseif t == "prompt" then useProximityPrompt(a.match)
+  elseif t == "click" then useClickDetector(a.match)
+  elseif t == "sit" then sitOn(a.match)
+  elseif t == "respawn" then local _, hum = parts() if hum then hum.Health = 0 end
   end
 end
 
---========================== STATE SNAPSHOT ==========================--
-local lastHeavy, cachedParts, cachedButtons = 0, {}, {}
+--========================== PERCEPTION ==========================--
+local lastHeavy, cache = 0, {}
+local function round(n) return n and math.floor(n * 10) / 10 or nil end
+local function vec(p) return p and { x = round(p.X), y = round(p.Y), z = round(p.Z) } or nil end
+
 local function gatherState()
   local _, hum, hrp = parts()
-  local st = { pos = hrp and { x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z } or nil, stuck = stuck }
+  local st = {}
+  if hrp then st.pos = vec(hrp.Position); st.vel = vec(hrp.AssemblyLinearVelocity) end
+  if hum then
+    st.health = round(hum.Health); st.maxHealth = round(hum.MaxHealth)
+    st.grounded = grounded(hum); st.walkSpeed = hum.WalkSpeed; st.sitting = hum.Sit
+  end
+  st.stuck = stuck
+  st.hasTarget = target ~= nil or targetPlayer ~= nil
+  -- look-ahead
+  local s = senseAhead()
+  if s then st.ahead = { obstacle = s.obstacle, gap = s.gap } end
+
   -- nearby players
   local pl = {}
   for _, p in ipairs(Players:GetPlayers()) do
-    if p ~= LP and p.Character and p.Character:FindFirstChild("HumanoidRootPart") and hrp then
-      pl[#pl + 1] = { name = p.Name, dist = math.floor((p.Character.HumanoidRootPart.Position - hrp.Position).Magnitude) }
-    end
+    local ph = p ~= LP and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+    if ph and hrp then pl[#pl + 1] = { name = p.Name, dist = math.floor((ph.Position - hrp.Position).Magnitude), pos = vec(ph.Position) } end
   end
   st.players = pl
-  -- heavy scan (parts + buttons) at most every 2s
-  if tick() - lastHeavy > 2 then
+
+  -- leaderstats (score / goals)
+  local ls = LP:FindFirstChild("leaderstats")
+  if ls then local t = {} for _, v in ipairs(ls:GetChildren()) do t[v.Name] = tostring(v.Value) end st.stats = t end
+
+  -- heavy world scan at most every 1.5s
+  if tick() - lastHeavy > 1.5 and hrp then
     lastHeavy = tick()
-    local seen, names = {}, {}
-    if hrp then
-      for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("BasePart") and d.Name ~= "" and not seen[d.Name] then
-          if (d.Position - hrp.Position).Magnitude < 80 then
-            seen[d.Name] = true; names[#names + 1] = d.Name
-            if #names >= 25 then break end
-          end
+    local parts_, prompts, clicks, seats, checkpoints = {}, {}, {}, {}, {}
+    local seen = {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+      local ref = d:IsA("BasePart") and d or (d.Parent and d.Parent:IsA("BasePart") and d.Parent) or nil
+      local within = ref and (ref.Position - hrp.Position).Magnitude < 90
+      if d:IsA("BasePart") and within and d.Name ~= "" and not seen[d.Name] then
+        seen[d.Name] = true; if #parts_ < 25 then parts_[#parts_ + 1] = d.Name end
+        local lname = string.lower(d.Name)
+        if (string.find(lname, "checkpoint") or string.find(lname, "stage") or string.find(lname, "finish") or string.find(lname, "end") or string.find(lname, "goal")) and #checkpoints < 10 then
+          checkpoints[#checkpoints + 1] = { name = d.Name, pos = vec(d.Position) }
         end
+      elseif d:IsA("ProximityPrompt") and within and #prompts < 12 then
+        prompts[#prompts + 1] = { text = d.ObjectText ~= "" and d.ObjectText or d.Name, action = d.ActionText }
+      elseif d:IsA("ClickDetector") and within and #clicks < 12 then
+        clicks[#clicks + 1] = (d.Parent and d.Parent.Name) or "click"
+      elseif (d:IsA("Seat") or d:IsA("VehicleSeat")) and within and #seats < 8 then
+        seats[#seats + 1] = d.Name
       end
     end
-    cachedParts = names
     local btns, pg = {}, LP:FindFirstChild("PlayerGui")
-    if pg then
-      for _, d in ipairs(pg:GetDescendants()) do
-        if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
-          btns[#btns + 1] = (d:IsA("TextButton") and d.Text ~= "" and d.Text) or d.Name
-          if #btns >= 25 then break end
-        end
+    if pg then for _, d in ipairs(pg:GetDescendants()) do
+      if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
+        btns[#btns + 1] = (d:IsA("TextButton") and d.Text ~= "" and d.Text) or d.Name
+        if #btns >= 25 then break end
       end
-    end
-    cachedButtons = btns
+    end end
+    cache = { parts = parts_, prompts = prompts, clicks = clicks, seats = seats, checkpoints = checkpoints, buttons = btns }
   end
-  st.parts = cachedParts
-  st.buttons = cachedButtons
+  st.parts = cache.parts; st.prompts = cache.prompts; st.clicks = cache.clicks
+  st.seats = cache.seats; st.checkpoints = cache.checkpoints; st.buttons = cache.buttons
   return st
 end
 
@@ -291,7 +387,7 @@ local function onServerMessage(obj)
     sessionId = obj.sessionId
     log("connected as", ROLE, "room", ROOM, obj.paired and ("· paired with " .. obj.paired) or "· waiting for partner")
   elseif obj.type == "act" then
-    for _, a in ipairs(obj.actions or {}) do execute(a) end
+    for _, a in ipairs(obj.actions or {}) do pcall(execute, a) end
   end
 end
 
@@ -299,59 +395,68 @@ end
 local function hookChat()
   if ROLE ~= "ai" then return end
   local function relay(from, text)
-    if not text or text == "" then return end
-    if from == LP.Name then return end
+    if not text or text == "" or from == LP.Name then return end
     sendRaw({ type = "chat", from = from, text = text })
   end
   pcall(function()
     if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
       TextChatService.MessageReceived:Connect(function(m)
         local from = "someone"
-        if m.TextSource then
-          local p = Players:GetPlayerByUserId(m.TextSource.UserId)
-          if p then from = p.Name end
-        end
+        if m.TextSource then local p = Players:GetPlayerByUserId(m.TextSource.UserId) if p then from = p.Name end end
         relay(from, m.Text)
       end)
     end
   end)
-  -- legacy chat + always-on fallback
   local function hookPlayer(p) p.Chatted:Connect(function(msg) relay(p.Name, msg) end) end
   for _, p in ipairs(Players:GetPlayers()) do if p ~= LP then pcall(hookPlayer, p) end end
   Players.PlayerAdded:Connect(function(p) pcall(hookPlayer, p) end)
 end
 
--- WebSocket transport
+-- report death so the brain can react / retry
+local function hookDeath()
+  local function hook(char)
+    local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+    if hum then hum.Died:Connect(function() sendRaw({ type = "event", event = "died" }) end) end
+  end
+  if LP.Character then pcall(hook, LP.Character) end
+  LP.CharacterAdded:Connect(function(c) pcall(hook, c) end)
+end
+
+-- WebSocket transport with auto-reconnect
 local function startWS()
-  local connect = (rawget(getfenv(), "WebSocket") and WebSocket.connect)
-    or (syn and syn.websocket and syn.websocket.connect)
-    or (rawget(getfenv(), "websocket") and websocket.connect)
+  local connect = (rawget(env, "WebSocket") and WebSocket.connect)
+    or (rawget(env, "syn") and syn.websocket and syn.websocket.connect)
+    or (rawget(env, "websocket") and websocket.connect)
   if not connect then return false end
-  local ok, ws = pcall(connect, CONNECTOR_URL)
-  if not ok or not ws then log("WebSocket connect failed:", tostring(ws)); return false end
-  sendRaw = function(obj) pcall(function() ws:Send(HttpService:JSONEncode(obj)) end) end
-  ws.OnMessage:Connect(function(data)
-    local ok2, obj = pcall(function() return HttpService:JSONDecode(data) end)
-    if ok2 then onServerMessage(obj) end
-  end)
-  ws.OnClose:Connect(function() log("socket closed") end)
-  sendRaw({ type = "hello", role = ROLE, room = ROOM, username = LP.Name, placeId = game.PlaceId })
-  return true
+  local function open()
+    local ok, ws = pcall(connect, CONNECTOR_URL)
+    if not ok or not ws then log("WebSocket connect failed:", tostring(ws)); return false end
+    sendRaw = function(obj) pcall(function() ws:Send(HttpService:JSONEncode(obj)) end) end
+    ws.OnMessage:Connect(function(data)
+      local ok2, obj = pcall(function() return HttpService:JSONDecode(data) end)
+      if ok2 then onServerMessage(obj) end
+    end)
+    ws.OnClose:Connect(function()
+      log("socket closed — reconnecting in 3s")
+      sendRaw = function(_) end
+      task.wait(3)
+      if not open() then log("reconnect failed") end
+    end)
+    ws:Send(HttpService:JSONEncode({ type = "hello", role = ROLE, room = ROOM, username = LP.Name, placeId = game.PlaceId }))
+    return true
+  end
+  return open()
 end
 
 -- HTTP-poll transport (for executors without WebSocket)
 local function httpReq(method, path, bodyTable)
-  local reqfn = (syn and syn.request) or (http and http.request) or rawget(getfenv(), "http_request") or rawget(getfenv(), "request")
+  local reqfn = (rawget(env, "syn") and syn.request) or (rawget(env, "http") and http.request) or rawget(env, "http_request") or rawget(env, "request")
   local base = CONNECTOR_URL
-  if isWS then base = (string.sub(base,1,4)=="wss:" and "https" or "http") .. string.sub(base, (string.find(base, ":") )) end
+  if isWS then base = (string.sub(base, 1, 4) == "wss:" and "https" or "http") .. string.sub(base, string.find(base, ":")) end
   base = base:gsub("/ws$", ""):gsub("/$", "")
-  local url = base .. path
-  if reqfn then
-    local res = reqfn({ Url = url, Method = method, Headers = { ["Content-Type"] = "application/json" }, Body = bodyTable and HttpService:JSONEncode(bodyTable) or nil })
-    if res and res.Body then local ok, j = pcall(function() return HttpService:JSONDecode(res.Body) end) if ok then return j end end
-    return nil
-  end
-  -- last resort: GET-only HttpGet can't POST; bail
+  if not reqfn then return nil end
+  local res = reqfn({ Url = base .. path, Method = method, Headers = { ["Content-Type"] = "application/json" }, Body = bodyTable and HttpService:JSONEncode(bodyTable) or nil })
+  if res and res.Body then local ok, j = pcall(function() return HttpService:JSONDecode(res.Body) end) if ok then return j end end
   return nil
 end
 
@@ -378,33 +483,34 @@ local function startHTTP()
   return true
 end
 
---========================== MAIN LOOPS ==========================--
+--========================== MAIN ==========================--
 local connected = false
 if isWS then connected = startWS() end
-if not connected then
-  if isWS then log("falling back to HTTP poll…") end
-  connected = startHTTP()
-end
+if not connected then if isWS then log("falling back to HTTP poll…") end connected = startHTTP() end
 if not connected then log("could not connect to connector at " .. CONNECTOR_URL); return end
 
 hookChat()
+hookDeath()
 
--- movement + stuck detection
-RunService.Heartbeat:Connect(function()
-  pcall(walkStep)
-end)
+RunService.Heartbeat:Connect(function() pcall(navigate) end)
+task.spawn(function() while true do pcall(refreshFilter) task.wait(2) end end)
+
+-- long-stuck event (so the brain can replan a route)
 task.spawn(function()
-  while true do pcall(updateStuck) task.wait(0.4) end
+  while true do
+    task.wait(2.5)
+    if stuck and (target or targetPlayer) then sendRaw({ type = "event", event = "stuck" }) end
+  end
 end)
 
 -- state uplink (WS mode; HTTP mode sends state in its poll loop)
 if isWS then
   task.spawn(function()
-    while sessionId do
-      if sendRaw then sendRaw({ type = "state", username = LP.Name, state = gatherState() }) end
-      task.wait(0.4)
+    while true do
+      if sessionId and sendRaw then sendRaw({ type = "state", username = LP.Name, state = gatherState() }) end
+      task.wait(0.5)
     end
   end)
 end
 
-log("running. Role=" .. ROLE .. "  Room=" .. ROOM .. "  — just chat in game to talk to the AI.")
+log("running. Role=" .. ROLE .. "  Room=" .. ROOM .. "  — chat in game to talk; try 'play', 'win', 'explore', 'follow me'.")

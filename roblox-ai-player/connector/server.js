@@ -13,12 +13,16 @@
 // Lua client executes them.
 
 const http = require("http");
-const { decide, parseCommand, onChat, mem } = require("./brain");
+const { decide, parseCommand, onChat, plan, mem, AUTO_MODES } = require("./brain");
 const llm = require("./llm");
 
 const PORT = process.env.PORT || 8080;
 const TICK_MS = Number(process.env.TICK_MS || 300);
 const STALE_MS = Number(process.env.STALE_MS || 15000);
+// how often the LLM re-plans in autonomous modes (ms). Kept well above TICK_MS
+// so the client's own reflexes handle moment-to-moment movement between plans.
+const AUTONOMY_MS = Number(process.env.AUTONOMY_MS || 2500);
+const MAX_EVENTS = 20;
 
 let WebSocketServer = null;
 try { ({ WebSocketServer } = require("ws")); }
@@ -115,15 +119,44 @@ function handleMessage(s, msg) {
     }
     case "scriptResult": {
       // the client ran a script the brain wrote; remember the outcome so the
-      // next think() can fix it, and log it
+      // next think() can fix it, and log it. A fresh result is worth replanning.
       s.lastScriptResult = { id: msg.id, ok: !!msg.ok, err: msg.err || null, at: Date.now() };
+      if (s.role === "ai") mem(s.id).planDue = true;
       console.log(`[connector] scriptResult #${msg.id} ok=${s.lastScriptResult.ok}${msg.err ? " err=" + msg.err : ""}`);
+      break;
+    }
+    case "event": {
+      // the client reports a gameplay event (died / stuck / reachedTarget / ...).
+      // Keep a short ring buffer the planner reads, and nudge a replan now.
+      if (s.role !== "ai") break;
+      if (!s.events) s.events = [];
+      s.events.push({ event: msg.event || "event", info: msg.info || null, at: Date.now() });
+      if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
+      mem(s.id).planDue = true;
       break;
     }
     case "bye":
       dropSession(s.id);
       break;
   }
+}
+
+// Run the LLM planner for one AI if it's in an autonomous mode and either due
+// on the clock or nudged by an event. Guards against overlapping async calls.
+function maybePlan(ai) {
+  if (llm.PROVIDER === "none") return;
+  const m = mem(ai.id);
+  if (!AUTO_MODES[m.mode]) return;
+  if (ai._planning) return;                        // one in flight already
+  const now = Date.now();
+  if (!m.planDue && now - (m.lastPlan || 0) < AUTONOMY_MS) return;
+  m.planDue = false;
+  m.lastPlan = now;
+  ai._planning = true;
+  plan(ai, pairedHuman(ai), llm)
+    .then((actions) => { if (actions && actions.length) send(ai, { type: "act", actions }); })
+    .catch((e) => console.warn("[connector] plan error:", e.message))
+    .finally(() => { ai._planning = false; });
 }
 
 // ---------------------------------------------------------------------------
@@ -137,8 +170,11 @@ setInterval(() => {
   for (const r of rooms.values()) {
     for (const ai of r.ais.values()) {
       const human = pairedHuman(ai);
+      // rule-based reflexes / follow / race every tick…
       const actions = decide(ai, human, r.waypoints);
       if (actions && actions.length) send(ai, { type: "act", actions });
+      // …and the LLM planner on its own slower cadence when in an auto mode.
+      maybePlan(ai);
     }
   }
 }, TICK_MS);

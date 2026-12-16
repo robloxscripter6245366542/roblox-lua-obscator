@@ -4,8 +4,26 @@ An AI that plays Roblox **with you**, on a second account, in the same server.
 You run a loadstring, there's **no in-game UI**, and you just **talk in Roblox
 chat** — the AI (powered by **Claude or ChatGPT** in the connector) talks back
 and actually does things: walks, jumps, follows you, touches pads, clicks
-buttons, fires remotes, runs obbies, and can even **write a script, run it
-in-game to test it, and fix it** from your chat.
+buttons, triggers ProximityPrompts, sits in seats, fires remotes, runs obbies,
+and can even **write a script, run it in-game to test it, and fix it** from your
+chat.
+
+### What makes it strong
+
+- **Rich perception.** Every half-second the client sends the brain a full world
+  snapshot: your position/velocity/health, whether you're grounded, a raycast of
+  what's *directly ahead* (obstacle vs. gap), nearby players, **checkpoints**,
+  **ProximityPrompts**, **ClickDetectors**, **seats**, on-screen GUI **buttons**,
+  and your **leaderstats**. The AI decides from what it can actually see.
+- **Local reflexes (no round-trip).** Movement runs on the client's own
+  `Heartbeat` loop: it auto-jumps gaps and obstacles it senses ahead, detects
+  being stuck and strafes to recover, and reports `reachedTarget`. So it stays
+  responsive even between the slower LLM planning ticks.
+- **Autonomous play loop.** Say *"play"*, *"win"*, *"beat it"* or *"explore"* and
+  it enters **auto mode**: the brain is re-consulted every couple of seconds
+  **and immediately on events** (it died, got stuck, reached a target, finished a
+  script) to pick the next move — a `moveTo` toward the next checkpoint, a prompt
+  / click / touch, etc. — until the goal is done.
 
 ```
    You (main account)            Connector (the "app" / brain)        AI (2nd account)
@@ -36,8 +54,8 @@ in-game to test it, and fix it** from your chat.
 | Path | What it is |
 |---|---|
 | `connector/server.js` | The connector: WebSocket **and** HTTP-poll server, rooms, pairing, tick loop. |
-| `connector/brain.js` | Rule-based fallback brain (follow, come, race, stop, `/ai` commands). |
-| `connector/llm.js` | The real brain: Claude (`claude-opus-5-5`) or ChatGPT, behind one interface. |
+| `connector/brain.js` | Brain: rule-based fallback (follow/come/race/stop/`/ai` cmds) **+ the autonomous plan loop** that drives the LLM in auto modes and on events. |
+| `connector/llm.js` | The real brain: Claude (`claude-opus-5-5`) or ChatGPT, behind one interface. Gets the rich snapshot, returns `{say, actions, goal, script}`. |
 | `client/AIPlayer.lua` | The loadstring you run on both accounts. No UI. Chat-driven. |
 
 ## 1. Run the connector
@@ -58,7 +76,9 @@ WebSockets (Render, Railway, Fly, a VPS). Point the client at its public URL.
 
 Env vars: `PORT`, `AI_PROVIDER` (`claude`|`openai`|`none`), `ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, `CLAUDE_MODEL` (default `claude-opus-5-5`), `OPENAI_MODEL`
-(default `gpt-4o-mini`), `TICK_MS`.
+(default `gpt-4o-mini`), `TICK_MS` (reflex/decision tick, default 300),
+`AUTONOMY_MS` (how often the LLM re-plans in auto mode, default 2500),
+`STALE_MS` (drop a silent client after this, default 15000).
 
 ## 2. Run the client on both accounts
 
@@ -83,7 +103,9 @@ in chat, and acts.
 ### Rule-based commands (work even with no LLM)
 
 Type in chat: `come` · `follow` · `stop` · `jump` · `race` · `touch <name>` ·
-`click <name>` · `press <name>` · `fire <remote>` · `say <text>`.
+`click <name>` · `press <name>` · `fire <remote>` · `say <text>`, plus
+`play` / `win` / `beat` / `explore` / `auto` to hand control to the autonomous
+loop (that one needs an LLM configured — with no key it just idles in auto).
 
 ## 3. "Make a script, test it, fix it"
 
