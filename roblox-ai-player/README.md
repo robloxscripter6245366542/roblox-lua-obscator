@@ -90,6 +90,12 @@ With no key it still runs in **rule-based mode** (follow / `/ai <command>`), jus
 without conversation. Host it anywhere that keeps a process alive and allows
 WebSockets (Render, Railway, Fly, a VPS). Point the client at its public URL.
 
+**No-key autopilot.** Even with no API key, saying `play` / `auto` / `explore`
+turns on a built-in **autopilot**: it heads through checkpoints/stages in order,
+pokes nearby ProximityPrompts, presses obvious *Play/Start/Claim* buttons, and
+wanders to keep exploring — all on its own, no LLM. It's heuristic (not as smart
+as the Claude/ChatGPT brain, which actually plans), but it self-drives for free.
+
 Env vars: `PORT`, `AI_PROVIDER` (`claude`|`openai`|`none`), `ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, `CLAUDE_MODEL` (default `claude-opus-5-5`), `OPENAI_MODEL`
 (default `gpt-4o-mini`), `TICK_MS` (reflex/decision tick, default 300),

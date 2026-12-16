@@ -16,6 +16,9 @@ const http = require("http");
 const { decide, parseCommand, onChat, plan, mem, AUTO_MODES } = require("./brain");
 const llm = require("./llm");
 
+// with no LLM key, the brain's built-in autopilot self-drives auto/explore/play
+const DECIDE_OPTS = { autopilot: llm.PROVIDER === "none" };
+
 const PORT = process.env.PORT || 8080;
 const TICK_MS = Number(process.env.TICK_MS || 300);
 const STALE_MS = Number(process.env.STALE_MS || 15000);
@@ -193,7 +196,7 @@ setInterval(() => {
     for (const ai of r.ais.values()) {
       const human = pairedHuman(ai);
       // rule-based reflexes / follow / race every tick…
-      const actions = decide(ai, human, r.waypoints);
+      const actions = decide(ai, human, r.waypoints, DECIDE_OPTS);
       if (actions && actions.length) send(ai, { type: "act", actions });
       // …and the LLM planner on its own slower cadence when in an auto mode.
       maybePlan(ai);
@@ -245,7 +248,7 @@ function doPoll(b, res) {
   if (s.role === "ai") {
     const human = pairedHuman(s);
     const r = room(s.roomCode);
-    const actions = decide(s, human, r.waypoints);
+    const actions = decide(s, human, r.waypoints, DECIDE_OPTS);
     if (actions && actions.length) s.outbox.push({ type: "act", actions });
   }
   const out = s.outbox.splice(0, s.outbox.length);

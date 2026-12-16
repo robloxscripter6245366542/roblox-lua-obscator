@@ -68,8 +68,63 @@ function parseCommand(session, text) {
   return null;
 }
 
+// No-LLM AUTOPILOT: lets the bot self-drive in auto/explore/play modes with no
+// API key. Heuristic, not clever: head through checkpoints in order, else poke
+// the nearest ProximityPrompt / press an obvious start button / touch a nearby
+// pad, else wander so it keeps exploring. Reflex auto-jump is on the client.
+function autopilot(session, human, waypoints) {
+  const m = mem(session.id);
+  const self = session.state || {};
+  const pos = self.pos;
+  const now = Date.now();
+  if (!pos) return [];
+  if (!m.visited) m.visited = {};
+
+  // 1) progress through checkpoints/stages in rough order
+  const cps = Array.isArray(self.checkpoints) ? self.checkpoints : [];
+  if (cps.length) {
+    // pick the nearest checkpoint we haven't marked visited yet
+    let best = null, bestD = Infinity;
+    for (const c of cps) {
+      if (!c || !c.pos || m.visited[c.name]) continue;
+      const d = DIST(pos, c.pos);
+      if (d < bestD) { best = c; bestD = d; }
+    }
+    if (best) {
+      if (bestD < 8) { m.visited[best.name] = true; }      // reached it
+      else { return [{ type: "moveTo", x: best.pos.x, y: best.pos.y, z: best.pos.z }]; }
+    } else {
+      m.visited = {}; // all seen — allow another lap / re-scan
+    }
+  }
+
+  // 2) poke the nearest ProximityPrompt occasionally (doors, pickups, shops)
+  if (Array.isArray(self.prompts) && self.prompts.length && now - (m.lastPoke || 0) > 1500) {
+    m.lastPoke = now;
+    const p = self.prompts[0];
+    return [{ type: "prompt", match: (p && (p.text || p.action)) || "" }];
+  }
+
+  // 3) press an obvious "play/start/continue" GUI button if present
+  if (Array.isArray(self.buttons) && now - (m.lastBtn || 0) > 2500) {
+    const hit = self.buttons.find((b) => /\b(play|start|begin|continue|next|claim|spin|open)\b/i.test(String(b)));
+    if (hit) { m.lastBtn = now; return [{ type: "clickGui", match: String(hit) }]; }
+  }
+
+  // 4) nothing obvious — wander to keep exploring (and occasionally jump)
+  if (now - (m.lastWander || 0) > 2000) {
+    m.lastWander = now;
+    const ang = Math.random() * Math.PI * 2, r = 18 + Math.random() * 22;
+    const out = [{ type: "moveTo", x: pos.x + Math.cos(ang) * r, y: pos.y, z: pos.z + Math.sin(ang) * r }];
+    if (self.stuck) out.push({ type: "jump" });
+    return out;
+  }
+  return [];
+}
+
 // Main per-tick decision. Returns an array of actions (possibly empty).
-function decide(session, human, waypoints) {
+// opts.autopilot = true makes auto modes self-drive here (used when no LLM).
+function decide(session, human, waypoints, opts) {
   const m = mem(session.id);
   const self = session.state || {};
   const selfPos = self.pos;
@@ -90,9 +145,9 @@ function decide(session, human, waypoints) {
     return [];
   }
 
-  // in LLM-driven modes the planner sets targets; the client's own reflexes
-  // handle moment-to-moment movement, so the tick adds nothing here
-  if (AUTO_MODES[m.mode]) return [];
+  // auto modes: with an LLM the planner sets targets (tick adds nothing); with
+  // no LLM, the built-in autopilot self-drives so it still plays for free.
+  if (AUTO_MODES[m.mode]) return opts && opts.autopilot ? autopilot(session, human, waypoints) : [];
 
   // auto-jump if the client reported it is stuck
   if (self.stuck && now - m.lastJump > 1200) {
