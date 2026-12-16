@@ -24,6 +24,16 @@ chat.
   **and immediately on events** (it died, got stuck, reached a target, finished a
   script) to pick the next move — a `moveTo` toward the next checkpoint, a prompt
   / click / touch, etc. — until the goal is done.
+- **Touch UI & buy.** It sees your on-screen GUI buttons and your currency
+  (leaderstats), presses buttons (`clickGui`), and **buys** in-game items
+  (`buy` — clicks the shop/buy/confirm button, or fires a buy remote), watching
+  your stats to confirm the purchase. (In-game economy only — it never triggers
+  a real Robux / MarketplaceService purchase.)
+- **Grind / farm.** Say *"grind"*, *"farm"*, *"collect"* or *"sell loop"* and the
+  brain works out the repeating loop once (e.g. go to ore → mine it → go to
+  seller → click Sell) and the connector **replays that cycle on its own** —
+  cheap and resilient, so it keeps grinding between the occasional LLM re-plans
+  and even if the LLM is briefly unavailable. *"stop"* ends it.
 
 ```
    You (main account)            Connector (the "app" / brain)        AI (2nd account)
@@ -78,6 +88,7 @@ Env vars: `PORT`, `AI_PROVIDER` (`claude`|`openai`|`none`), `ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, `CLAUDE_MODEL` (default `claude-opus-5-5`), `OPENAI_MODEL`
 (default `gpt-4o-mini`), `TICK_MS` (reflex/decision tick, default 300),
 `AUTONOMY_MS` (how often the LLM re-plans in auto mode, default 2500),
+`CYCLE_MS` (how often a stored grind cycle advances one step, default 2200),
 `STALE_MS` (drop a silent client after this, default 15000).
 
 ## 2. Run the client on both accounts
@@ -103,9 +114,10 @@ in chat, and acts.
 ### Rule-based commands (work even with no LLM)
 
 Type in chat: `come` · `follow` · `stop` · `jump` · `race` · `touch <name>` ·
-`click <name>` · `press <name>` · `fire <remote>` · `say <text>`, plus
-`play` / `win` / `beat` / `explore` / `auto` to hand control to the autonomous
-loop (that one needs an LLM configured — with no key it just idles in auto).
+`buy <item>` · `click <name>` · `press <name>` · `fire <remote>` · `say <text>`,
+plus `play` / `win` / `beat` / `explore` / `auto` and `grind` / `farm` /
+`collect` / `sell` to hand control to the autonomous loop (those need an LLM
+configured — with no key it just idles in auto until you set a cycle).
 
 ## 3. "Make a script, test it, fix it"
 

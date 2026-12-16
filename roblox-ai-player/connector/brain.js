@@ -18,12 +18,21 @@ const memory = new Map(); // sessionId -> { mode, raceIdx, lastJump }
 
 function mem(sessionId) {
   let m = memory.get(sessionId);
-  if (!m) { m = { mode: "follow", goal: null, raceIdx: 0, lastJump: 0, lastPlan: 0, planDue: false }; memory.set(sessionId, m); }
+  if (!m) {
+    m = {
+      mode: "follow", goal: null, raceIdx: 0, lastJump: 0, lastPlan: 0, planDue: false,
+      cycle: null, cycleIdx: 0, lastCycle: 0, // repeatable routine for grind/farm
+    };
+    memory.set(sessionId, m);
+  }
   return m;
 }
 
-// modes the LLM planner drives (decide() stays out of their way)
-const AUTO_MODES = { auto: true, explore: true, play: true };
+// modes the LLM planner drives. decide() stays out of their way EXCEPT that in
+// grind/farm it cheaply replays a stored cycle between (rarer) LLM re-plans.
+const AUTO_MODES = { auto: true, explore: true, play: true, grind: true, farm: true };
+// how often (ms) a stored grind cycle advances one step on the plain tick
+const CYCLE_MS = Number(process.env.CYCLE_MS || 2200);
 
 // Parse a free-text command from the human into a mode / one-shot action.
 // Commands (typed by the human as "/ai <cmd>" in game, or sent from a UI):
@@ -47,9 +56,11 @@ function parseCommand(session, text) {
   if (/^(stop|stay|wait|halt)\b/.test(lower)) { m.mode = "idle"; return [{ type: "stop" }]; }
   if (/^follow\b/.test(lower)) { m.mode = "follow"; return null; }
   if (/^race\b/.test(lower)) { m.mode = "race"; m.raceIdx = 0; return null; }
+  if (/^(grind|farm|collect|sell)\b/.test(lower)) { m.mode = "grind"; m.goal = raw; m.cycle = null; m.cycleIdx = 0; m.planDue = true; return null; }
   if (/^(play|win|beat|explore|auto|go)\b/.test(lower)) { m.mode = "auto"; m.goal = raw; m.planDue = true; return null; }
   if (/^jump\b/.test(lower)) return [{ type: "jump" }];
   if (/^touch\b/.test(lower)) return [{ type: "touch", match: rest("touch") }];
+  if (/^(buy|purchase)\b/.test(lower)) return [{ type: "buy", match: rest(lower.startsWith("purchase") ? "purchase" : "buy") }];
   if (/^click\b/.test(lower)) return [{ type: "clickGui", match: rest("click") }];
   if (/^press\b/.test(lower)) return [{ type: "clickGui", match: rest("press") }];
   if (/^fire\b/.test(lower)) return [{ type: "fireRemote", match: rest("fire"), args: [] }];
@@ -65,6 +76,19 @@ function decide(session, human, waypoints) {
   const humanPos = human && human.state && human.state.pos;
   const now = Date.now();
   const actions = [];
+
+  // grind/farm: if the planner has stored a repeatable cycle, replay it one
+  // step at a time on a slow cadence — cheap, resilient grinding that keeps
+  // going between (rare) LLM re-plans and even if the LLM is briefly down.
+  if ((m.mode === "grind" || m.mode === "farm") && Array.isArray(m.cycle) && m.cycle.length) {
+    if (now - (m.lastCycle || 0) >= CYCLE_MS) {
+      m.lastCycle = now;
+      const step = m.cycle[m.cycleIdx % m.cycle.length];
+      m.cycleIdx = (m.cycleIdx + 1) % m.cycle.length;
+      if (step && step.type) return [step];
+    }
+    return [];
+  }
 
   // in LLM-driven modes the planner sets targets; the client's own reflexes
   // handle moment-to-moment movement, so the tick adds nothing here
@@ -126,11 +150,21 @@ function applyActions(session, say, actions, goal) {
       case "follow": m.mode = "follow"; break;
       case "race": m.mode = "race"; m.raceIdx = 0; break;
       case "auto": case "explore": case "play": m.mode = "auto"; break;
-      case "setGoal": if (a.goal) m.goal = a.goal; m.mode = "auto"; break;
-      case "stop": m.mode = "idle"; out.push({ type: "stop" }); break;
+      case "grind": case "farm":
+        m.mode = "grind";
+        if (Array.isArray(a.cycle)) { m.cycle = a.cycle.filter((c) => c && typeof c.type === "string").slice(0, 8); m.cycleIdx = 0; m.lastCycle = 0; }
+        break;
+      case "setCycle":
+        // define/replace the repeatable grind routine and switch to grind mode
+        m.mode = "grind";
+        m.cycle = Array.isArray(a.cycle) ? a.cycle.filter((c) => c && typeof c.type === "string").slice(0, 8) : null;
+        m.cycleIdx = 0; m.lastCycle = 0;
+        break;
+      case "setGoal": if (a.goal) m.goal = a.goal; if (!AUTO_MODES[m.mode]) m.mode = "auto"; break;
+      case "stop": m.mode = "idle"; m.cycle = null; out.push({ type: "stop" }); break;
       // one-shot actions the Lua client performs directly
       case "moveTo": case "jump": case "touch": case "clickGui": case "fireRemote":
-      case "prompt": case "click": case "sit": case "respawn": case "chat":
+      case "prompt": case "click": case "sit": case "respawn": case "chat": case "buy":
         out.push(a); break;
       default: break; // ignore unknown action types
     }

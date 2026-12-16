@@ -41,9 +41,14 @@ Action shapes (use only these):
   {"type":"click","match":"<name>"}    trigger the nearest ClickDetector on a part containing <name>
   {"type":"sit","match":"<name>"}      sit on the nearest Seat/VehicleSeat
   {"type":"clickGui","match":"<text>"} click the on-screen button whose text/name contains <text>
+  {"type":"buy","match":"<item>"}      buy an item in-game: clicks its shop button (or a
+                                       buy/purchase/confirm button), else fires a buy remote
   {"type":"fireRemote","match":"<name>","args":[]}  fire a RemoteEvent by name
   {"type":"race"}                      run the connector's stored waypoints in order
   {"type":"respawn"}                   reset your character (only if hopelessly stuck)
+  {"type":"setCycle","cycle":[<Action>...]}  define a repeatable grind routine (≤8 steps); the
+                                       connector replays it step-by-step so you grind cheaply
+                                       without being re-asked every time
 
 HOW TO PLAY: when the friend asks you to play / win / beat / explore a game or obby, reply
 {"type":"auto"} plus a "goal", then on each "plan" tick steer with ONE good move — usually a
@@ -51,6 +56,15 @@ HOW TO PLAY: when the friend asks you to play / win / beat / explore a game or o
 Use "ahead" (obstacle/gap) and "grounded" to time jumps; use "stats"/"checkpoints" to judge progress.
 If events shows "died", head back to the last checkpoint; if "stuck", change route (moveTo to a side,
 or jump). Keep actions minimal (0-2 per tick). Never claim an action you didn't include.
+
+TOUCH UI & BUY: the snapshot's "buttons" are on-screen GUI buttons you can press with {"clickGui"};
+"stats" is your currency/leaderstats. To shop, open the shop (a clickGui/prompt), then {"buy","match":
+"<item>"}. Watch "stats" to confirm a purchase went through, and don't buy what you can't afford.
+
+GRIND / FARM: when asked to grind, farm, collect or sell, work out the repeating loop (e.g. moveTo an
+ore → touch/click it → moveTo the seller → clickGui "sell"), then send ONE {"setCycle","cycle":[...]}
+with those steps. The connector repeats the cycle on its own. Adjust it with a new setCycle when the
+world changes (events, or stats stop rising); {"stop"} ends the grind.
 
 MAKE A SCRIPT: if the friend asks you to make/write/build a script, GUI or hub, put runnable Luau in
 "script" (not actions). It runs in the executor; you get scriptResult {ok,err} next turn — if ok is

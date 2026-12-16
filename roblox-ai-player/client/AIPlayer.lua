@@ -257,6 +257,36 @@ local function fireRemote(matchStr, args)
   end
 end
 
+-- buy/purchase an in-game item. Tries, in order: a GUI button whose text/name
+-- matches the item; a "buy/purchase/confirm" button if the item name misses;
+-- and a buy/purchase RemoteEvent (item name passed as the arg). In-game economy
+-- only — this never prompts a real Robux (MarketplaceService) purchase.
+local function buyItem(matchStr)
+  local btn = matchStr and matchStr ~= "" and findButton(matchStr) or nil
+  if not btn then
+    for _, w in ipairs({ "buy", "purchase", "confirm", "equip", "redeem" }) do
+      btn = findButton(w); if btn then break end
+    end
+  end
+  if btn then clickButton(btn:IsA("TextButton") and btn.Text ~= "" and btn.Text or btn.Name); return end
+  -- no button found: try a purchase remote, passing the item name along
+  for _, name in ipairs({ matchStr, "buy", "purchase", "shop" }) do
+    if name and name ~= "" then
+      for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
+          local ln = string.lower(d.Name)
+          if string.find(ln, "buy", 1, true) or string.find(ln, "purchase", 1, true) then
+            pcall(function()
+              if d:IsA("RemoteEvent") then d:FireServer(matchStr) else d:InvokeServer(matchStr) end
+            end)
+            return
+          end
+        end
+      end
+    end
+  end
+end
+
 local function useProximityPrompt(matchStr)
   local prompt = nearestMatch("ProximityPrompt", matchStr, true)
   if not prompt then return end
@@ -302,6 +332,7 @@ local function execute(a)
   elseif t == "follow" then targetPlayer = a.target or targetPlayer followDist = a.distance or followDist
   elseif t == "touch" then touchPart(a.match)
   elseif t == "clickGui" then clickButton(a.match)
+  elseif t == "buy" then buyItem(a.match)
   elseif t == "fireRemote" then fireRemote(a.match, a.args)
   elseif t == "prompt" then useProximityPrompt(a.match)
   elseif t == "click" then useClickDetector(a.match)
