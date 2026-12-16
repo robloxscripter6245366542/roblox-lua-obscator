@@ -1,0 +1,243 @@
+// server.js — the "connector" an AI-player Roblox client connects to.
+//
+// Two transports, same protocol, so it works with any executor:
+//   * WebSocket  (ws://host:PORT/ws)   — for executors with WebSocket.connect
+//   * HTTP poll  (POST /join, /poll)   — for executors with only HttpGet/request
+//
+// Roles:
+//   * "human" — your main account. Streams state + relays your "/ai ..." cmds.
+//   * "ai"    — a second account's client. The brain drives it to play with you.
+//
+// Pair up by sharing a ROOM code: run the loadstring on both accounts with the
+// same room. The brain (brain.js) decides the AI's actions every tick and the
+// Lua client executes them.
+
+const http = require("http");
+const { decide, parseCommand, onChat, mem } = require("./brain");
+const llm = require("./llm");
+
+const PORT = process.env.PORT || 8080;
+const TICK_MS = Number(process.env.TICK_MS || 300);
+const STALE_MS = Number(process.env.STALE_MS || 15000);
+
+let WebSocketServer = null;
+try { ({ WebSocketServer } = require("ws")); }
+catch (e) { console.warn("[connector] 'ws' not installed — WebSocket disabled, HTTP poll still works. Run: npm install"); }
+
+// ---------------------------------------------------------------------------
+// state
+// ---------------------------------------------------------------------------
+const rooms = new Map(); // roomCode -> { humans:Map, ais:Map, waypoints:[] }
+const sessions = new Map(); // sessionId -> session
+
+function room(code) {
+  let r = rooms.get(code);
+  if (!r) { r = { humans: new Map(), ais: new Map(), waypoints: [] }; rooms.set(code, r); }
+  return r;
+}
+
+let seq = 0;
+function makeSession({ role, roomCode, username, placeId, ws }) {
+  const id = `s_${Date.now().toString(36)}_${(seq++).toString(36)}`;
+  const s = {
+    id, role: role === "ai" ? "ai" : "human",
+    roomCode: String(roomCode || "lobby"),
+    username: username || (role === "ai" ? "AI" : "Player"),
+    placeId: placeId || 0,
+    ws: ws || null,
+    state: {}, outbox: [], lastSeen: Date.now(),
+  };
+  sessions.set(id, s);
+  const r = room(s.roomCode);
+  (s.role === "ai" ? r.ais : r.humans).set(id, s);
+  console.log(`[connector] +${s.role} "${s.username}" room=${s.roomCode} id=${id}`);
+  return s;
+}
+
+function dropSession(id) {
+  const s = sessions.get(id);
+  if (!s) return;
+  const r = rooms.get(s.roomCode);
+  if (r) { r.humans.delete(id); r.ais.delete(id); }
+  sessions.delete(id);
+  console.log(`[connector] -${s.role} "${s.username}" id=${id}`);
+}
+
+function pairedHuman(s) {
+  const r = rooms.get(s.roomCode);
+  if (!r) return null;
+  for (const h of r.humans.values()) return h; // first human in the room
+  return null;
+}
+
+function send(s, obj) {
+  if (s.ws && s.ws.readyState === 1) {
+    try { s.ws.send(JSON.stringify(obj)); return; } catch (e) {}
+  }
+  s.outbox.push(obj); // http-poll clients drain this
+  if (s.outbox.length > 50) s.outbox.splice(0, s.outbox.length - 50);
+}
+
+// Apply one inbound message from a client. Returns actions to send back now
+// (used by the HTTP poll path); WS clients get actions on the tick loop.
+function handleMessage(s, msg) {
+  s.lastSeen = Date.now();
+  switch (msg && msg.type) {
+    case "state":
+      s.state = msg.state || {};
+      if (msg.username) s.username = msg.username;
+      break;
+    case "command": {
+      // a human relays "/ai <text>" — apply it to every AI in the room
+      const r = rooms.get(s.roomCode);
+      if (r) for (const ai of r.ais.values()) {
+        const oneShots = parseCommand(ai, msg.text);
+        if (oneShots) for (const a of oneShots) send(ai, { type: "act", actions: [a] });
+      }
+      break;
+    }
+    case "chat": {
+      // the AI client relays a chat line it heard in game. Think about it
+      // (LLM or rule-based) and send back something to say + do.
+      const speaker = msg.from || "someone";
+      if (s.role !== "ai") break;                       // only AIs act on heard chat
+      if (speaker === s.username) break;                 // ignore our own messages
+      const human = pairedHuman(s);
+      onChat(s, human, msg.text || "", speaker, llm)
+        .then((actions) => { if (actions && actions.length) send(s, { type: "act", actions }); })
+        .catch((e) => console.warn("[connector] onChat error:", e.message));
+      break;
+    }
+    case "waypoints": {
+      const r = room(s.roomCode);
+      if (Array.isArray(msg.points)) r.waypoints = msg.points;
+      break;
+    }
+    case "scriptResult": {
+      // the client ran a script the brain wrote; remember the outcome so the
+      // next think() can fix it, and log it
+      s.lastScriptResult = { id: msg.id, ok: !!msg.ok, err: msg.err || null, at: Date.now() };
+      console.log(`[connector] scriptResult #${msg.id} ok=${s.lastScriptResult.ok}${msg.err ? " err=" + msg.err : ""}`);
+      break;
+    }
+    case "bye":
+      dropSession(s.id);
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// tick: drive every AI
+// ---------------------------------------------------------------------------
+setInterval(() => {
+  const now = Date.now();
+  for (const s of [...sessions.values()]) {
+    if (now - s.lastSeen > STALE_MS) { dropSession(s.id); continue; }
+  }
+  for (const r of rooms.values()) {
+    for (const ai of r.ais.values()) {
+      const human = pairedHuman(ai);
+      const actions = decide(ai, human, r.waypoints);
+      if (actions && actions.length) send(ai, { type: "act", actions });
+    }
+  }
+}, TICK_MS);
+
+// ---------------------------------------------------------------------------
+// HTTP (health, info, join, poll)
+// ---------------------------------------------------------------------------
+function readJson(req, cb) {
+  let body = "";
+  req.on("data", (c) => { body += c; if (body.length > 1e6) req.destroy(); });
+  req.on("end", () => { try { cb(body ? JSON.parse(body) : {}); } catch (e) { cb(null); } });
+  req.on("error", () => cb(null));
+}
+function json(res, code, obj) {
+  const s = JSON.stringify(obj);
+  res.writeHead(code, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
+  res.end(s);
+}
+
+const server = http.createServer((req, res) => {
+  const url = (req.url || "/").split("?")[0];
+
+  if (req.method === "GET" && url === "/healthz") return json(res, 200, { ok: true });
+  if (req.method === "GET" && url === "/") {
+    const aiCount = [...sessions.values()].filter((s) => s.role === "ai").length;
+    const humanCount = [...sessions.values()].filter((s) => s.role === "human").length;
+    res.writeHead(200, { "Content-Type": "text/html" });
+    return res.end(`<!doctype html><meta charset=utf-8><title>Roblox AI connector</title>
+<style>body{font:15px system-ui;max-width:640px;margin:48px auto;padding:0 16px;color:#111}code{background:#f0f0f3;padding:2px 6px;border-radius:6px}</style>
+<h1>Roblox AI connector</h1><p>Online. Rooms: ${rooms.size} · humans: ${humanCount} · AIs: ${aiCount}.</p>
+<p>Point the loadstring's <code>CONNECTOR_URL</code> at this host. WebSocket at <code>/ws</code>, HTTP poll at <code>/join</code> + <code>/poll</code>.</p>`);
+  }
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Access-Control-Allow-Methods": "POST,GET,OPTIONS" });
+    return res.end();
+  }
+
+  if (req.method === "POST" && url === "/join") {
+    return readJson(req, (b) => {
+      if (!b) return json(res, 400, { error: "bad json" });
+      const s = makeSession({ role: b.role, roomCode: b.room, username: b.username, placeId: b.placeId });
+      const human = pairedHuman(s);
+      json(res, 200, { sessionId: s.id, role: s.role, room: s.roomCode, paired: human ? human.username : null });
+    });
+  }
+
+  if (req.method === "POST" && url === "/poll") {
+    return readJson(req, (b) => {
+      if (!b || !b.sessionId) return json(res, 400, { error: "missing sessionId" });
+      const s = sessions.get(b.sessionId);
+      if (!s) return json(res, 410, { error: "unknown session, rejoin" });
+      if (b.state) handleMessage(s, { type: "state", state: b.state, username: b.username });
+      if (b.command) handleMessage(s, { type: "command", text: b.command });
+      if (b.waypoints) handleMessage(s, { type: "waypoints", points: b.waypoints });
+      if (b.chat) {
+        const lines = Array.isArray(b.chat) ? b.chat : [b.chat];
+        for (const c of lines) handleMessage(s, { type: "chat", from: c.from, text: c.text });
+      }
+      if (Array.isArray(b.events)) for (const ev of b.events) handleMessage(s, ev);
+      // for AI http clients, compute a fresh decision right now too
+      if (s.role === "ai") {
+        const human = pairedHuman(s);
+        const r = room(s.roomCode);
+        const actions = decide(s, human, r.waypoints);
+        if (actions && actions.length) s.outbox.push({ type: "act", actions });
+      }
+      const out = s.outbox.splice(0, s.outbox.length);
+      json(res, 200, { ok: true, messages: out, paired: (pairedHuman(s) || {}).username || null });
+    });
+  }
+
+  json(res, 404, { error: "not found" });
+});
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+if (WebSocketServer) {
+  const wss = new WebSocketServer({ server, path: "/ws" });
+  wss.on("connection", (ws, req) => {
+    let s = null;
+    ws.on("message", (data) => {
+      let msg; try { msg = JSON.parse(data.toString()); } catch (e) { return; }
+      if (!s) {
+        if (msg.type !== "hello") { ws.send(JSON.stringify({ type: "error", error: "send hello first" })); return; }
+        s = makeSession({ role: msg.role, roomCode: msg.room, username: msg.username, placeId: msg.placeId, ws });
+        const human = pairedHuman(s);
+        ws.send(JSON.stringify({ type: "welcome", sessionId: s.id, role: s.role, room: s.roomCode, paired: human ? human.username : null }));
+        return;
+      }
+      handleMessage(s, msg);
+    });
+    ws.on("close", () => { if (s) dropSession(s.id); });
+    ws.on("error", () => { if (s) dropSession(s.id); });
+  });
+}
+
+server.listen(PORT, () => {
+  console.log(`[connector] listening on :${PORT}  (ws:${WebSocketServer ? " on /ws" : " disabled"}, http poll on /join + /poll, tick ${TICK_MS}ms)`);
+  console.log(`[connector] brain: ${llm.PROVIDER}${llm.PROVIDER === "claude" ? " (" + llm.CLAUDE_MODEL + ")" : llm.PROVIDER === "openai" ? " (" + llm.OPENAI_MODEL + ")" : " — rule-based, set ANTHROPIC_API_KEY or OPENAI_API_KEY for a real brain"}`);
+});
