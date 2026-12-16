@@ -19,6 +19,11 @@ local CONNECTOR_URL = "ws://127.0.0.1:8080/ws" -- ws://host:port/ws OR http://ho
 local ROOM          = "myroom"
 local ROLE          = "ai"                      -- "ai" on the bot, "human" on you
 local AI_NAME       = "Buddy"
+-- SELF_URL: the raw URL you loadstring this file from. Set it so the AI survives
+-- TELEPORTS — when a game redirects you to another place/experience it re-injects
+-- itself there and rejoins the SAME room, so it keeps playing without you. Leave
+-- "" only if your executor auto-re-runs scripts on teleport.
+local SELF_URL      = ""
 --============================================================--
 
 local Players = game:GetService("Players")
@@ -80,6 +85,11 @@ local function wsConnect()
   return nil
 end
 
+-- queue a script to re-run after a teleport (so the AI survives redirects to
+-- another place / experience). Named differently across executors.
+local _queueteleport = resolve("queue_on_teleport", "queueonteleport")
+  or (_syn and _syn.queue_on_teleport) or (_fluxus and _fluxus.queue_on_teleport)
+
 -- worst-case GET-only transport (truly minimal executors): HttpGet/HttpGetAsync
 local _httpget = (function()
   local ok = pcall(function() return game.HttpGetAsync end)
@@ -102,6 +112,7 @@ local CAPS = {
   clickDetector = _fireclick ~= nil,
   loadstring = _loadstring ~= nil,
   vim = VIM ~= nil,
+  queueTeleport = _queueteleport ~= nil,
 }
 
 --========================== CHARACTER ==========================--
@@ -419,6 +430,7 @@ local function gatherState()
   end
   st.stuck = stuck
   st.hasTarget = target ~= nil or targetPlayer ~= nil
+  st.placeId = game.PlaceId; st.jobId = game.JobId -- so the brain tracks which place it's in
   -- look-ahead
   local s = senseAhead()
   if s then st.ahead = { obstacle = s.obstacle, gap = s.gap } end
@@ -514,6 +526,43 @@ local function hookDeath()
   end
   if LP.Character then pcall(hook, LP.Character) end
   LP.CharacterAdded:Connect(function(c) pcall(hook, c) end)
+end
+
+-- survive TELEPORTS: when the game redirects the bot to another place/experience,
+-- re-inject this script there so it reconnects to the SAME room and keeps playing.
+local function teleportLoader()
+  -- the exact code to run after arriving in the new place
+  if SELF_URL ~= "" then
+    return "loadstring(game:HttpGet('" .. SELF_URL .. "'))()"
+  end
+  return nil
+end
+
+local function queueSelfForTeleport()
+  if not _queueteleport then return false end
+  local code = teleportLoader()
+  if not code then return false end
+  local ok = pcall(_queueteleport, code)
+  return ok
+end
+
+local function hookTeleport()
+  -- queue now so it's registered before any teleport fires
+  local armed = queueSelfForTeleport()
+  -- tell the brain a teleport is happening (and re-arm, in case it clears on use)
+  pcall(function()
+    LP.OnTeleport:Connect(function(state)
+      if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+        pcall(sendRaw, { type = "event", event = "teleport", info = { to = nil, from = game.PlaceId } })
+        queueSelfForTeleport()
+      elseif state == Enum.TeleportState.Failed then
+        pcall(sendRaw, { type = "event", event = "teleportFailed" })
+      end
+    end)
+  end)
+  if armed then log("teleport persistence armed (will rejoin room after redirects)")
+  elseif _queueteleport and SELF_URL == "" then log("teleport: set SELF_URL to survive redirects (executor supports it)")
+  elseif not _queueteleport then log("teleport: this executor can't re-inject after redirects (no queue_on_teleport)") end
 end
 
 -- WebSocket transport with auto-reconnect
@@ -624,6 +673,7 @@ if not transport then log("could not connect to connector at " .. CONNECTOR_URL)
 
 hookChat()
 hookDeath()
+hookTeleport()
 
 RunService.Heartbeat:Connect(function() pcall(navigate) end)
 task.spawn(function() while true do pcall(refreshFilter) task.wait(2) end end)

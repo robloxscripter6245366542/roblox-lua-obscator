@@ -54,6 +54,16 @@ function makeSession({ role, roomCode, username, placeId, ws }) {
   sessions.set(id, s);
   const r = room(s.roomCode);
   (s.role === "ai" ? r.ais : r.humans).set(id, s);
+  // resume the goal after a teleport/reconnect: a new AI in a room that just had
+  // one inherits its mode/goal/cycle, so it keeps playing without being re-told.
+  if (s.role === "ai" && r.resume) {
+    const m = mem(s.id);
+    m.mode = r.resume.mode || m.mode;
+    m.goal = r.resume.goal || m.goal;
+    m.cycle = r.resume.cycle || m.cycle;
+    m.cycleIdx = 0; m.planDue = true;
+    if (m.mode && m.mode !== "follow") console.log(`[connector] ai "${s.username}" resumed mode=${m.mode}${m.goal ? ' goal="' + m.goal + '"' : ""}`);
+  }
   console.log(`[connector] +${s.role} "${s.username}" room=${s.roomCode} id=${id}`);
   return s;
 }
@@ -87,10 +97,22 @@ function send(s, obj) {
 function handleMessage(s, msg) {
   s.lastSeen = Date.now();
   switch (msg && msg.type) {
-    case "state":
+    case "state": {
+      const prevPlace = s.placeId;
       s.state = msg.state || {};
       if (msg.username) s.username = msg.username;
+      // track place/job so a teleport (redirect to another experience) is visible
+      if (s.state.placeId) s.placeId = s.state.placeId;
+      if (s.state.jobId) s.jobId = s.state.jobId;
+      if (s.role === "ai" && prevPlace && s.placeId && prevPlace !== s.placeId) {
+        if (!s.events) s.events = [];
+        s.events.push({ event: "placeChanged", info: { from: prevPlace, to: s.placeId }, at: Date.now() });
+        if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
+        mem(s.id).planDue = true;
+        console.log(`[connector] ai "${s.username}" place ${prevPlace} -> ${s.placeId}`);
+      }
       break;
+    }
     case "command": {
       // a human relays "/ai <text>" — apply it to every AI in the room
       const r = rooms.get(s.roomCode);
@@ -175,6 +197,11 @@ setInterval(() => {
       if (actions && actions.length) send(ai, { type: "act", actions });
       // …and the LLM planner on its own slower cadence when in an auto mode.
       maybePlan(ai);
+      // keep a snapshot so a teleport/reconnect in this room resumes the goal
+      const m = mem(ai.id);
+      if (m.mode && m.mode !== "follow" && m.mode !== "idle") {
+        r.resume = { mode: m.mode, goal: m.goal, cycle: m.cycle };
+      }
     }
   }
 }, TICK_MS);

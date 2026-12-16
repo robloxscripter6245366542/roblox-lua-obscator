@@ -34,6 +34,12 @@ chat.
   seller → click Sell) and the connector **replays that cycle on its own** —
   cheap and resilient, so it keeps grinding between the occasional LLM re-plans
   and even if the LLM is briefly unavailable. *"stop"* ends it.
+- **Survives teleports / redirects.** When a game teleports the bot to another
+  place or experience (lobby → round, a hub that sends you into a game, etc.) it
+  **re-injects itself in the new place, rejoins the same room, and resumes the
+  same goal** — so it knows it's still playing and just keeps going. Set
+  `SELF_URL` (below) to enable this; the connector remembers the mode/goal so the
+  reconnected bot picks up where it left off.
 
 ```
    You (main account)            Connector (the "app" / brain)        AI (2nd account)
@@ -101,7 +107,14 @@ local CONNECTOR_URL = "ws://YOUR_HOST:8080/ws"  -- or http://YOUR_HOST:8080 (aut
 local ROOM          = "myroom"                   -- SAME on both accounts
 local ROLE          = "ai"                        -- "ai" on the bot, "human" on you
 local AI_NAME       = "Buddy"
+local SELF_URL      = ""                           -- raw URL you load this from; set it to survive teleports
 ```
+
+Set `SELF_URL` to the same raw URL you pass to `loadstring(game:HttpGet(...))`.
+When the game redirects the bot to another place, the client queues itself to
+re-run there (via the executor's `queue_on_teleport`), reconnects to the same
+`ROOM`, and the connector resumes its goal. If your executor lacks
+`queue_on_teleport`, the startup log says so — most mainstream ones have it.
 
 - **Main account:** `ROLE = "human"` — shares who/where you are so the AI can find and follow you.
 - **Bot account:** `ROLE = "ai"` — the brain drives it.
