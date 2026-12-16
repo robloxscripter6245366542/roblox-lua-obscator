@@ -182,6 +182,7 @@ function buildCtx(session, human, extra) {
     humanName: human && human.username,
     humanPos: human && human.state && human.state.pos,
     state: session.state || {},
+    caps: session.caps || null,
     events: (session.events || []).slice(-6),
     lastScriptResult: session.lastScriptResult || null,
   }, extra || {});

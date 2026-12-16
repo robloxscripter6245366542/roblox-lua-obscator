@@ -139,11 +139,33 @@ the last good script and commits it. It's left off by default because it needs
 **your** repo and token — ask and I'll wire `connector/github.js` with the repo
 you want and a `GITHUB_TOKEN` env var.
 
-## Executor requirements
+## Executor requirements (works across the whole UNC range)
 
-Best experience needs an executor with **`WebSocket.connect`** (or
-`syn.websocket`). HTTP-only executors work too via the `/poll` fallback (needs
-`request`/`http_request`/`syn.request`). For full action support it also uses,
-when available: `firetouchinterest` (touch pads), `firesignal`/`getconnections`
-or `VirtualInputManager` (click buttons), and `loadstring` (make/test scripts).
-Everything is guarded, so missing functions degrade gracefully.
+The client resolves every executor function across naming variants and from any
+source (`getgenv`, the script env, or a raw global), reports what it found, and
+**degrades gracefully** — so it runs on high-UNC executors (everything) *and*
+low-UNC ones (almost nothing).
+
+**Transport — it picks the best your executor has, in order:**
+
+1. **WebSocket** — `WebSocket.connect` / `syn.websocket.connect` / `websocket` /
+   `lua_websocket` (real-time, best).
+2. **HTTP POST poll** — `request` / `http_request` / `syn.request` /
+   `http.request` / `fluxus.request`.
+3. **HTTP GET poll** — needs only `game:HttpGet`/`HttpGetAsync`. The request body
+   is URL-encoded into `?b=…`, so even the most minimal executors can connect.
+
+**Actions — each uses the best method available, else falls back:**
+
+| Capability | High-UNC function | Low-UNC fallback |
+|---|---|---|
+| touch pads | `firetouchinterest` | walk onto the part (pathfind) |
+| click GUI / buy | `firesignal`/`getconnections` → `VirtualInputManager` | (whichever exists) |
+| ProximityPrompt | `fireproximityprompt` | walk to the prompt's part |
+| ClickDetector | `fireclickdetector` | walk to the part |
+| make/test scripts | `loadstring` | skipped (reported as unsupported) |
+
+On startup it logs an `executor caps:` line listing what's supported, and sends
+those **caps to the brain** so the AI won't ask for an action your executor
+can't do (e.g. it uses `moveTo` instead of `touch` when `firetouchinterest` is
+missing). Movement, follow, chat, and firing remotes work on **every** executor.

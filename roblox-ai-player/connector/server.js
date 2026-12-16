@@ -194,10 +194,55 @@ function json(res, code, obj) {
   res.end(s);
 }
 
+// Shared handling for the two client request shapes, so POST and GET-only
+// clients hit exactly the same room/session logic.
+function doJoin(b, res) {
+  if (!b) return json(res, 400, { error: "bad json" });
+  const s = makeSession({ role: b.role, roomCode: b.room, username: b.username, placeId: b.placeId });
+  if (b.caps && typeof b.caps === "object") s.caps = b.caps;
+  const human = pairedHuman(s);
+  json(res, 200, { sessionId: s.id, role: s.role, room: s.roomCode, paired: human ? human.username : null });
+}
+function doPoll(b, res) {
+  if (!b || !b.sessionId) return json(res, 400, { error: "missing sessionId" });
+  const s = sessions.get(b.sessionId);
+  if (!s) return json(res, 410, { error: "unknown session, rejoin" });
+  if (b.state) handleMessage(s, { type: "state", state: b.state, username: b.username });
+  if (b.command) handleMessage(s, { type: "command", text: b.command });
+  if (b.waypoints) handleMessage(s, { type: "waypoints", points: b.waypoints });
+  if (b.chat) {
+    const lines = Array.isArray(b.chat) ? b.chat : [b.chat];
+    for (const c of lines) handleMessage(s, { type: "chat", from: c.from, text: c.text });
+  }
+  if (Array.isArray(b.events)) for (const ev of b.events) handleMessage(s, ev);
+  if (s.role === "ai") {
+    const human = pairedHuman(s);
+    const r = room(s.roomCode);
+    const actions = decide(s, human, r.waypoints);
+    if (actions && actions.length) s.outbox.push({ type: "act", actions });
+  }
+  const out = s.outbox.splice(0, s.outbox.length);
+  json(res, 200, { ok: true, messages: out, paired: (pairedHuman(s) || {}).username || null });
+}
+// pull the JSON body out of a GET request's ?b=<url-encoded json> query param
+function queryBody(req) {
+  const q = (req.url || "").split("?")[1] || "";
+  for (const pair of q.split("&")) {
+    const i = pair.indexOf("=");
+    if (i > 0 && pair.slice(0, i) === "b") {
+      try { return JSON.parse(decodeURIComponent(pair.slice(i + 1))); } catch (e) { return null; }
+    }
+  }
+  return {};
+}
+
 const server = http.createServer((req, res) => {
   const url = (req.url || "/").split("?")[0];
 
   if (req.method === "GET" && url === "/healthz") return json(res, 200, { ok: true });
+  // GET-only transport (lowest-UNC executors): body arrives as ?b=<json>
+  if (req.method === "GET" && url === "/join") return doJoin(queryBody(req), res);
+  if (req.method === "GET" && url === "/poll") return doPoll(queryBody(req), res);
   if (req.method === "GET" && url === "/") {
     const aiCount = [...sessions.values()].filter((s) => s.role === "ai").length;
     const humanCount = [...sessions.values()].filter((s) => s.role === "human").length;
@@ -213,39 +258,8 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
-  if (req.method === "POST" && url === "/join") {
-    return readJson(req, (b) => {
-      if (!b) return json(res, 400, { error: "bad json" });
-      const s = makeSession({ role: b.role, roomCode: b.room, username: b.username, placeId: b.placeId });
-      const human = pairedHuman(s);
-      json(res, 200, { sessionId: s.id, role: s.role, room: s.roomCode, paired: human ? human.username : null });
-    });
-  }
-
-  if (req.method === "POST" && url === "/poll") {
-    return readJson(req, (b) => {
-      if (!b || !b.sessionId) return json(res, 400, { error: "missing sessionId" });
-      const s = sessions.get(b.sessionId);
-      if (!s) return json(res, 410, { error: "unknown session, rejoin" });
-      if (b.state) handleMessage(s, { type: "state", state: b.state, username: b.username });
-      if (b.command) handleMessage(s, { type: "command", text: b.command });
-      if (b.waypoints) handleMessage(s, { type: "waypoints", points: b.waypoints });
-      if (b.chat) {
-        const lines = Array.isArray(b.chat) ? b.chat : [b.chat];
-        for (const c of lines) handleMessage(s, { type: "chat", from: c.from, text: c.text });
-      }
-      if (Array.isArray(b.events)) for (const ev of b.events) handleMessage(s, ev);
-      // for AI http clients, compute a fresh decision right now too
-      if (s.role === "ai") {
-        const human = pairedHuman(s);
-        const r = room(s.roomCode);
-        const actions = decide(s, human, r.waypoints);
-        if (actions && actions.length) s.outbox.push({ type: "act", actions });
-      }
-      const out = s.outbox.splice(0, s.outbox.length);
-      json(res, 200, { ok: true, messages: out, paired: (pairedHuman(s) || {}).username || null });
-    });
-  }
+  if (req.method === "POST" && url === "/join") return readJson(req, (b) => doJoin(b, res));
+  if (req.method === "POST" && url === "/poll") return readJson(req, (b) => doPoll(b, res));
 
   json(res, 404, { error: "not found" });
 });
@@ -262,6 +276,7 @@ if (WebSocketServer) {
       if (!s) {
         if (msg.type !== "hello") { ws.send(JSON.stringify({ type: "error", error: "send hello first" })); return; }
         s = makeSession({ role: msg.role, roomCode: msg.room, username: msg.username, placeId: msg.placeId, ws });
+        if (msg.caps && typeof msg.caps === "object") s.caps = msg.caps;
         const human = pairedHuman(s);
         ws.send(JSON.stringify({ type: "welcome", sessionId: s.id, role: s.role, room: s.roomCode, paired: human ? human.username : null }));
         return;

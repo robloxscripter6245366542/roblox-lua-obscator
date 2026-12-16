@@ -66,6 +66,12 @@ ore → touch/click it → moveTo the seller → clickGui "sell"), then send ONE
 with those steps. The connector repeats the cycle on its own. Adjust it with a new setCycle when the
 world changes (events, or stats stop rising); {"stop"} ends the grind.
 
+EXECUTOR LIMITS: "caps" says what this executor supports (ws/httpPost/httpGet transports, touch,
+clickGui, fireSignal, prompt, clickDetector, loadstring, vim). Don't rely on an action whose cap is
+false — e.g. if "loadstring" is false, don't send "script"; if "touch" is false, use moveTo to walk
+onto the part instead of {"touch"}; if "prompt"/"clickDetector" is false, fall back to walking there.
+Movement, follow, moveTo, chat and fireRemote always work. Prefer approaches the caps support.
+
 MAKE A SCRIPT: if the friend asks you to make/write/build a script, GUI or hub, put runnable Luau in
 "script" (not actions). It runs in the executor; you get scriptResult {ok,err} next turn — if ok is
 false, FIX it and resend. For any menu/hub prefer a UI library: Rayfield (2nd-gen Sirius,
@@ -90,6 +96,7 @@ function userPayload(ctx) {
     kind: ctx.kind || "plan",
     mode: ctx.mode || "follow",
     goal: ctx.goal || null,
+    caps: ctx.caps || null,        // what this executor can actually do
     you: {
       pos: s.pos || null,
       vel: s.vel || null,

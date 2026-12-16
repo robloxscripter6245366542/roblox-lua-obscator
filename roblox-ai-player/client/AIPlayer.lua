@@ -27,19 +27,82 @@ local HttpService = game:GetService("HttpService")
 local Pathfinding = game:GetService("PathfindingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TextChatService = game:GetService("TextChatService")
-local VIM = (function() local ok, v = pcall(function() return game:GetService("VirtualInputManager") end) return ok and v or nil end)()
 
 local LP = Players.LocalPlayer
 local function log(...) print("[AIPlayer]", ...) end
 local sendRaw = function(_) end -- set by the transport once connected
 
--- executor helpers (all optional; guarded)
-local env = (getgenv and getgenv()) or getfenv()
-local _firetouch = rawget(env, "firetouchinterest")
-local _firesignal = rawget(env, "firesignal")
-local _getconns = rawget(env, "getconnections") or rawget(env, "get_signal_cons")
-local _fireprompt = rawget(env, "fireproximityprompt")
-local _fireclick = rawget(env, "fireclickdetector")
+-- ===================== EXECUTOR CAPABILITY LAYER =====================
+-- Works across the whole UNC range: high-UNC executors expose everything,
+-- low-UNC ones expose almost nothing. We resolve each function from wherever
+-- it lives (getgenv, the script env, or a raw global), across naming variants,
+-- and degrade gracefully when something is missing.
+local genv = (type(getgenv) == "function" and getgenv()) or nil
+local fenv = (type(getfenv) == "function" and getfenv()) or nil
+
+local function lookup(name)
+  local ok, v
+  if genv then ok, v = pcall(function() return genv[name] end); if ok and v ~= nil then return v end end
+  if fenv then ok, v = pcall(function() return fenv[name] end); if ok and v ~= nil then return v end end
+  ok, v = pcall(function() return (getfenv and getfenv(0) or _G)[name] end); if ok and v ~= nil then return v end
+  ok, v = pcall(function() return _G[name] end); if ok and v ~= nil then return v end
+  return nil
+end
+
+-- resolve(...) -> first global that exists under any of the given alias names
+local function resolve(...)
+  for _, name in ipairs({ ... }) do local v = lookup(name); if v ~= nil then return v end end
+  return nil
+end
+
+-- executor helpers (all optional; every call site is guarded)
+local _firetouch  = resolve("firetouchinterest", "fireTouchInterest")
+local _firesignal = resolve("firesignal", "fireSignal")
+local _getconns   = resolve("getconnections", "get_signal_cons", "getConnections")
+local _fireprompt = resolve("fireproximityprompt", "fireProximityPrompt")
+local _fireclick  = resolve("fireclickdetector", "fireClickDetector")
+local _loadstring = resolve("loadstring")                       -- some low-UNC lack it
+local VIM = (function() local ok, v = pcall(function() return game:GetService("VirtualInputManager") end) return ok and v or nil end)()
+
+-- HTTP request fn (POST-capable), across every executor dialect
+local _syn    = resolve("syn")
+local _http   = resolve("http")
+local _fluxus = resolve("fluxus")
+local _request = resolve("request", "http_request", "httprequest", "httpRequest")
+  or (_syn and _syn.request) or (_http and _http.request) or (_fluxus and _fluxus.request)
+
+-- WebSocket connect fn, across every executor dialect
+local function wsConnect()
+  local w = resolve("WebSocket", "websocket", "Websocket")
+  if type(w) == "table" and type(w.connect) == "function" then return w.connect end
+  if _syn and _syn.websocket and _syn.websocket.connect then return _syn.websocket.connect end
+  local lc = resolve("lua_websocket"); if type(lc) == "table" and lc.connect then return lc.connect end
+  return nil
+end
+
+-- worst-case GET-only transport (truly minimal executors): HttpGet/HttpGetAsync
+local _httpget = (function()
+  local ok = pcall(function() return game.HttpGetAsync end)
+  if ok then return function(u) return game:HttpGetAsync(u) end end
+  local ok2 = pcall(function() return game.HttpGet end)
+  if ok2 then return function(u) return game:HttpGet(u) end end
+  return nil
+end)()
+
+-- what this executor can do — logged for you and sent to the brain so it won't
+-- ask for actions this executor physically can't perform
+local CAPS = {
+  ws = wsConnect() ~= nil,
+  httpPost = _request ~= nil,
+  httpGet = _httpget ~= nil,
+  touch = _firetouch ~= nil,
+  clickGui = (_firesignal ~= nil) or (_getconns ~= nil) or (VIM ~= nil),
+  fireSignal = (_firesignal ~= nil) or (_getconns ~= nil),
+  prompt = _fireprompt ~= nil,
+  clickDetector = _fireclick ~= nil,
+  loadstring = _loadstring ~= nil,
+  vim = VIM ~= nil,
+}
 
 --========================== CHARACTER ==========================--
 local function parts()
@@ -309,10 +372,10 @@ end
 -- run a script the brain wrote, in the executor, and report the result back
 local function runGenScript(code, id)
   if type(code) ~= "string" or code == "" then return end
-  if type(loadstring) ~= "function" then
+  if type(_loadstring) ~= "function" then
     sendRaw({ type = "scriptResult", id = id, ok = false, err = "no loadstring in this executor" }) return
   end
-  local chunk, compileErr = loadstring(code)
+  local chunk, compileErr = _loadstring(code)
   if not chunk then sendRaw({ type = "scriptResult", id = id, ok = false, err = "compile: " .. tostring(compileErr) }) return end
   task.spawn(function()
     local ok, err = pcall(chunk)
@@ -455,48 +518,65 @@ end
 
 -- WebSocket transport with auto-reconnect
 local function startWS()
-  local connect = (rawget(env, "WebSocket") and WebSocket.connect)
-    or (rawget(env, "syn") and syn.websocket and syn.websocket.connect)
-    or (rawget(env, "websocket") and websocket.connect)
+  local connect = wsConnect()
   if not connect then return false end
   local function open()
     local ok, ws = pcall(connect, CONNECTOR_URL)
     if not ok or not ws then log("WebSocket connect failed:", tostring(ws)); return false end
     sendRaw = function(obj) pcall(function() ws:Send(HttpService:JSONEncode(obj)) end) end
-    ws.OnMessage:Connect(function(data)
+    -- OnMessage / OnClose signal names vary a little between executors; guard both.
+    pcall(function() (ws.OnMessage or ws.onMessage):Connect(function(data)
       local ok2, obj = pcall(function() return HttpService:JSONDecode(data) end)
       if ok2 then onServerMessage(obj) end
-    end)
-    ws.OnClose:Connect(function()
+    end) end)
+    pcall(function() (ws.OnClose or ws.onClose):Connect(function()
       log("socket closed — reconnecting in 3s")
       sendRaw = function(_) end
       task.wait(3)
       if not open() then log("reconnect failed") end
-    end)
-    ws:Send(HttpService:JSONEncode({ type = "hello", role = ROLE, room = ROOM, username = LP.Name, placeId = game.PlaceId }))
+    end) end)
+    ws:Send(HttpService:JSONEncode({ type = "hello", role = ROLE, room = ROOM, username = LP.Name, placeId = game.PlaceId, caps = CAPS }))
     return true
   end
   return open()
 end
 
--- HTTP-poll transport (for executors without WebSocket)
-local function httpReq(method, path, bodyTable)
-  local reqfn = (rawget(env, "syn") and syn.request) or (rawget(env, "http") and http.request) or rawget(env, "http_request") or rawget(env, "request")
+-- shared: the http(s) base URL (derived from CONNECTOR_URL, ws:// -> http://)
+local function httpBase()
   local base = CONNECTOR_URL
   if isWS then base = (string.sub(base, 1, 4) == "wss:" and "https" or "http") .. string.sub(base, string.find(base, ":")) end
-  base = base:gsub("/ws$", ""):gsub("/$", "")
-  if not reqfn then return nil end
-  local res = reqfn({ Url = base .. path, Method = method, Headers = { ["Content-Type"] = "application/json" }, Body = bodyTable and HttpService:JSONEncode(bodyTable) or nil })
-  if res and res.Body then local ok, j = pcall(function() return HttpService:JSONDecode(res.Body) end) if ok then return j end end
+  return (base:gsub("/ws$", ""):gsub("/$", ""))
+end
+
+-- POST transport (executors with request / http_request / syn.request / fluxus.request)
+local function httpReq(method, path, bodyTable)
+  if not _request then return nil end
+  local ok, res = pcall(_request, { Url = httpBase() .. path, Method = method, Headers = { ["Content-Type"] = "application/json" }, Body = bodyTable and HttpService:JSONEncode(bodyTable) or nil })
+  if not ok or not res then return nil end
+  local b = res.Body or res.body
+  if b then local okj, j = pcall(function() return HttpService:JSONDecode(b) end) if okj then return j end end
   return nil
 end
 
+-- GET-only transport primitive: body JSON is URL-encoded into a ?b= query param
+-- so even executors that ONLY expose HttpGet/HttpGetAsync can talk to the server
+local function httpGet(path, bodyTable)
+  if not _httpget then return nil end
+  local url = httpBase() .. path
+  if bodyTable then url = url .. "?b=" .. HttpService:UrlEncode(HttpService:JSONEncode(bodyTable)) end
+  local ok, body = pcall(_httpget, url)
+  if not ok or type(body) ~= "string" then return nil end
+  local okj, j = pcall(function() return HttpService:JSONDecode(body) end)
+  return okj and j or nil
+end
+
 local chatQueue, outEvents = {}, {}
-local function startHTTP()
-  local join = httpReq("POST", "/join", { role = ROLE, room = ROOM, username = LP.Name, placeId = game.PlaceId })
-  if not join or not join.sessionId then log("HTTP join failed — check CONNECTOR_URL / executor http support"); return false end
+-- one poll loop shared by both HTTP transports; `send` is the request primitive
+local function runHttpLoop(send, label)
+  local join = send("/join", { role = ROLE, room = ROOM, username = LP.Name, placeId = game.PlaceId, caps = CAPS })
+  if not join or not join.sessionId then log("HTTP join failed (" .. label .. ") — check CONNECTOR_URL / executor http support"); return false end
   sessionId = join.sessionId
-  log("connected (http) as", ROLE, "room", ROOM, join.paired and ("· paired with " .. join.paired) or "")
+  log("connected (" .. label .. ") as", ROLE, "room", ROOM, join.paired and ("· paired with " .. join.paired) or "")
   sendRaw = function(obj)
     if obj.type == "chat" then chatQueue[#chatQueue + 1] = { from = obj.from, text = obj.text }
     else outEvents[#outEvents + 1] = obj end
@@ -506,7 +586,7 @@ local function startHTTP()
       local body = { sessionId = sessionId, username = LP.Name, state = gatherState() }
       if #chatQueue > 0 then body.chat = chatQueue chatQueue = {} end
       if #outEvents > 0 then body.events = outEvents outEvents = {} end
-      local res = httpReq("POST", "/poll", body)
+      local res = send("/poll", body)
       if res and res.messages then for _, m in ipairs(res.messages) do onServerMessage(m) end end
       task.wait(0.4)
     end
@@ -514,11 +594,33 @@ local function startHTTP()
   return true
 end
 
+local function startHTTP()      -- POST (preferred when available)
+  return runHttpLoop(function(path, body) return httpReq("POST", path, body) end, "http")
+end
+local function startHTTPGet()   -- GET-only (lowest common denominator)
+  return runHttpLoop(function(path, body) return httpGet(path, body) end, "http-get")
+end
+
 --========================== MAIN ==========================--
-local connected = false
-if isWS then connected = startWS() end
-if not connected then if isWS then log("falling back to HTTP poll…") end connected = startHTTP() end
-if not connected then log("could not connect to connector at " .. CONNECTOR_URL); return end
+-- capability summary so you can see what your executor supports
+do
+  local on = {}
+  for k, v in pairs(CAPS) do if v then on[#on + 1] = k end end
+  table.sort(on)
+  log("executor caps:", table.concat(on, ", "))
+  if not CAPS.ws and not CAPS.httpPost and not CAPS.httpGet then
+    log("WARNING: no WebSocket, no request(), no HttpGet — this executor cannot reach the connector.")
+  end
+end
+
+-- Connect using the best transport this executor supports, degrading down to a
+-- GET-only loop for the lowest-UNC executors.
+local transport = nil
+if isWS and startWS() then transport = "ws"
+elseif startHTTP() then transport = "http"
+elseif startHTTPGet() then transport = "http-get"
+end
+if not transport then log("could not connect to connector at " .. CONNECTOR_URL); return end
 
 hookChat()
 hookDeath()
@@ -534,8 +636,8 @@ task.spawn(function()
   end
 end)
 
--- state uplink (WS mode; HTTP mode sends state in its poll loop)
-if isWS then
+-- state uplink (WebSocket only; both HTTP loops send state in their poll)
+if transport == "ws" then
   task.spawn(function()
     while true do
       if sessionId and sendRaw then sendRaw({ type = "state", username = LP.Name, state = gatherState() }) end
