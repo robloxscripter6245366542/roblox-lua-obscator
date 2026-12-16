@@ -97,6 +97,27 @@ Env vars: `PORT`, `AI_PROVIDER` (`claude`|`openai`|`none`), `ANTHROPIC_API_KEY`,
 `CYCLE_MS` (how often a stored grind cycle advances one step, default 2200),
 `STALE_MS` (drop a silent client after this, default 15000).
 
+### Host it with a public URL (so your Roblox client can reach it)
+
+Running it on `localhost` only works if Roblox is on the *same* machine. To use
+it normally, host it so you get a public URL:
+
+- **Render (one click):** this repo ships `render.yaml`. In Render → **New +** →
+  **Blueprint** → pick the repo. Then open the service's **Environment** tab and
+  set `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`). Your URL becomes
+  `wss://<service>.onrender.com/ws`.
+- **Docker (any VPS/host):** `connector/Dockerfile` is ready:
+  ```bash
+  cd roblox-ai-player/connector
+  docker build -t roblox-ai-connector .
+  docker run -p 8080:8080 -e AI_PROVIDER=claude -e ANTHROPIC_API_KEY=sk-ant-... roblox-ai-connector
+  ```
+- **Railway/Fly/etc.:** point them at `roblox-ai-player/connector`, start command
+  `node server.js`, set the key env var.
+
+Then set `CONNECTOR_URL` in the client to that public URL (use `wss://…/ws`, or
+`https://…` to force the HTTP fallback).
+
 ## 2. Run the client on both accounts
 
 Edit the CONFIG block at the top of `client/AIPlayer.lua` (or host it and load
