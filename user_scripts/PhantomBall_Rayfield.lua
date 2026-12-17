@@ -452,21 +452,40 @@ local function makeRing()
 end
 
 --// ═══════════════════════════  FX CLEAN  ════════════════════════════
+-- FX Clean strips the VISUAL clutter of ball-hit / slash effects only. It must NEVER
+-- remove Sound instances: the sword/slash sounds live inside the same effect objects,
+-- so destroying the whole effect (as before) also killed the game's sword sounds.
 local fxConn
+local VISUAL_CLASSES = {
+    ParticleEmitter = true, Trail = true, Beam = true, Decal = true, Texture = true,
+    Sparkles = true, Smoke = true, Fire = true,
+    PointLight = true, SpotLight = true, SurfaceLight = true,
+}
 local function fxMatch(inst)
     if not inst or not inst.Parent then return false end
+    if inst:IsA("Sound") then return false end  -- never target a sound
     local n = inst.Name
     if type(n) ~= "string" or n == "" then return false end
     local l = n:lower()
     return l:find("ballhit", 1, true) ~= nil or l:find("slasheffect", 1, true) ~= nil
 end
+-- Remove only the visual parts of a matched effect; keep every Sound so audio still plays.
+local function cleanEffect(inst)
+    if not inst or inst:IsA("Sound") then return end
+    if VISUAL_CLASSES[inst.ClassName] then pcall(function() inst:Destroy() end) return end
+    for _, d in ipairs(inst:GetDescendants()) do
+        if VISUAL_CLASSES[d.ClassName] then pcall(function() d:Destroy() end) end
+    end
+    -- hide the slash mesh/part without destroying it (that would take its Sounds with it)
+    if inst:IsA("BasePart") then pcall(function() inst.Transparency = 1 end) end
+end
 local function startFxClean()
     if fxConn then return end
     for _, d in ipairs(Workspace:GetDescendants()) do
-        if Config.FXClean and fxMatch(d) then pcall(function() d:Destroy() end) end
+        if Config.FXClean and fxMatch(d) then cleanEffect(d) end
     end
     fxConn = Workspace.DescendantAdded:Connect(function(inst)
-        if Config.FXClean and fxMatch(inst) then task.defer(function() pcall(function() inst:Destroy() end) end) end
+        if Config.FXClean and fxMatch(inst) then task.defer(function() cleanEffect(inst) end) end
     end)
     Maid:conn(fxConn)
 end
@@ -917,7 +936,7 @@ Toggle(Visuals, {
 
 Toggle(Visuals, {
     name = "FX clean",
-    description = "Strip ball-hit and slash effect objects for a cleaner view.",
+    description = "Strip the visual clutter of ball-hit / slash effects for a cleaner view. Keeps all sounds (sword/slash audio is untouched).",
     value = Config.FXClean,
     flag = "PH_FXClean",
     callback = function(v)
