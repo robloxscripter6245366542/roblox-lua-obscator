@@ -76,12 +76,25 @@ end
 --// ═════════════════════════════  CONFIG  ════════════════════════════
 local Config = {
     AutoParry      = false,  -- master autoparry toggle
-    LeadMs         = 45,     -- extra lead on top of ping before the ball reaches range (ms)
-    PingComp       = true,   -- add measured ping to the lead (press travel time)
-    MaxDistance    = 90,     -- outer safety cap; never press on a ball farther than this
+    -- The game's Deflect ability has built-in parry PREDICTION (BallFeel.TryPredictParry,
+    -- window clamped to ~0.3s, ping-aware) plus a pending-press. So the winning move is
+    -- to press when time-to-impact is INSIDE that window — not when the ball is far out
+    -- (an early press lands with no ball in predict range and just burns the ~1s server
+    -- cooldown, so the real impact arrives while locked out = a miss).
+    WindowMs       = 250,    -- press when time-to-impact <= this many ms (stay <= ~300)
+    PingComp       = true,   -- fold live ping into the window (press travel time)
     MinSpeed       = 5,      -- ignore a near-stationary ball (studs/s)
-    MinGap         = 0.80,   -- min seconds between deflect presses (= the ~1s deflect cooldown)
-    TargetOnly     = true,   -- only parry when the ball is targeting us
+    MaxDistance    = 170,    -- absolute sanity cap; never act on a ball farther than this
+    -- clash spam: a clash is the ball oscillating right on top of you. Inside ClashRange
+    -- and incoming, press rapidly (SpamGapMs) so the server registers your clicks. Outside
+    -- a clash, one press per SafetyGapMs so a single approach never wastes the cooldown.
+    SpamClash      = true,
+    ClashRange     = 30,     -- studs: inside this and incoming = clash, spam hard
+    SpamGapMs      = 25,     -- min ms between presses during a clash (CPS throttle)
+    SafetyGapMs    = 450,    -- min ms between presses outside a clash
+    TargetOnly     = true,   -- only parry when the ball is targeting us (ranked)
+    IncludeTraining= true,   -- also parry the lobby TrainingBall (solo practice)
+    AutoFace       = false,  -- turn the camera toward the incoming ball as it fires
     Visualizer     = true,   -- render the range ring
     FXClean        = false,  -- strip ballhit / slash effects
     ToggleKey      = "X",    -- keyboard toggle for autoparry
@@ -272,10 +285,24 @@ local function applyCurveAim()
     end
 end
 
--- Fire one real deflect (with optional curve aim).
-local function sendParry()
+-- Turn the camera toward the incoming ball (horizontal only) so the camera-based
+-- deflect direction points back along the line of fire. Skipped while Auto Curve is on
+-- (curve aims at an enemy instead at the press moment).
+local function faceBall(ballPos)
+    if not Config.AutoFace or Config.AutoCurve then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local camPos = cam.CFrame.Position
+    local look = Vector3.new(ballPos.X, camPos.Y, ballPos.Z)
+    if (look - camPos).Magnitude < 0.1 then return end
+    pcall(function() cam.CFrame = CFrame.lookAt(camPos, look) end)
+end
+
+-- Fire one real deflect. allowCurve=false skips the camera curve-aim (used during a
+-- clash where we spam presses and re-aiming every few ms would thrash the camera).
+local function sendParry(allowCurve)
     local ab = getDeflectAbility()
-    local restore = applyCurveAim()
+    local restore = (allowCurve ~= false) and applyCurveAim() or nil
     local ok = false
     if ab then ok = pcall(function() ab:Deflect() end) end
     if restore then restore() end
@@ -284,7 +311,7 @@ local function sendParry()
 end
 
 --// ═══════════════════════  BALL / TARGET READ  ══════════════════════
-local function getBall()
+local function resolveRankedBall()
     local bm = refs.GameInfo and refs.GameInfo.BallModel
     if typeof(bm) == "Instance" and bm.Parent then
         if bm:IsA("BasePart") then return bm end
@@ -297,6 +324,46 @@ local function getBall()
     if not gb then gb = Workspace:FindFirstChild("GameBall", true) end
     if gb then return gb:IsA("BasePart") and gb or gb:FindFirstChildWhichIsA("BasePart", true) end
     return nil
+end
+
+-- The lobby practice ball lives under Workspace.TrainingClient.TrainingBall and uses the
+-- SAME Deflect ability. It is solo (no sync-data target), so the loop treats it as always
+-- targeting us and gates purely on the incoming trajectory.
+local function resolveTrainingBall()
+    local TC = Workspace:FindFirstChild("TrainingClient")
+    local tb = TC and TC:FindFirstChild("TrainingBall")
+    if not tb then return nil end
+    if tb:IsA("BasePart") then return tb end
+    return tb:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- Returns (ball, isTraining). Prefers the ranked ball when it is actually in play
+-- (targeting someone or moving); otherwise falls back to the training ball in the lobby.
+local function getBall()
+    local ranked = resolveRankedBall()
+    if ranked then
+        local br = refs.BallReplicator
+        local sd = (type(br) == "table") and br.syncData or nil
+        local live = false
+        if sd then
+            local tgt = sd.TargetPlayerID
+            if (type(tgt) == "number" and tgt > 0) or (type(sd.Speed) == "number" and sd.Speed > Config.MinSpeed) then
+                live = true
+            end
+        end
+        if live then return ranked, false end
+        -- ranked ball exists but idle (intermission): prefer training if available
+        if Config.IncludeTraining then
+            local tb = resolveTrainingBall()
+            if tb then return tb, true end
+        end
+        return ranked, false
+    end
+    if Config.IncludeTraining then
+        local tb = resolveTrainingBall()
+        if tb then return tb, true end
+    end
+    return nil, false
 end
 
 local function getSyncData()
@@ -481,27 +548,44 @@ local function startLoop()
             return
         end
 
-        local ball = getBall()
+        local ball, isTraining = getBall()
         if not ball then
             if ring and ring.Parent then
                 ring.Color = Config.AutoParry and COLORS.red or COLORS.white
                 ring.CFrame = CFrame.new(hrp.Position)
             end
             status.dist = math.huge; status.speed = 0; status.targeting = false
+            status.training = false
             return
         end
 
         local now = os.clock()
-        local sd = getSyncData()
+        -- training ball has no sync-data; drive it off the finite-difference velocity
+        local sd = (not isTraining) and getSyncData() or nil
         local vel = getBallVelocity(ball, sd, now)
         local speed = vel.Magnitude
         local off = hrp.Position - ball.Position
         local dist = off.Magnitude
-        local targeting = isTargetingUs()
+
+        -- closing speed toward us (positive = the ball is approaching)
+        local closing = 0
+        if dist > 0 and speed > 0.01 then
+            closing = vel:Dot(-off.Unit)
+        end
+
+        -- Targeting: ranked uses the sync-data target; the training ball is solo, so any
+        -- incoming training ball counts as "targeting us".
+        local targeting
+        if isTraining then
+            targeting = closing > 0
+        else
+            targeting = isTargetingUs()
+        end
 
         status.speed = speed
         status.dist = dist
         status.targeting = targeting
+        status.training = isTraining
 
         -- visual ring radius scales with speed
         local rad = math.clamp(speed * 0.30 + 7, 9, 95)
@@ -510,32 +594,31 @@ local function startLoop()
             ring.CFrame = CFrame.new(hrp.Position)
         end
 
-        -- closing speed toward us (positive = approaching)
-        local closing = 0
-        if dist > 0 and speed > 0.01 then
-            closing = vel:Dot(-off.Unit)  -- component of ball velocity toward us
-        end
-
-        -- Time until the ball enters the REAL deflect range (~8.5 studs), not the
-        -- player centre. We press as the ball is about to be in range — pressing
-        -- any earlier just burns the ~1s deflect cooldown on an out-of-range ball.
+        -- TIME-TO-IMPACT, measured to the real ~8.5-stud deflect range. The Deflect
+        -- ability predicts a parry up to ~0.3s ahead (ping-aware), so the winning move
+        -- is to press once time-to-impact drops INSIDE that window — never earlier.
         local deflectRange = getDeflectRange()
-        local reach = dist - deflectRange
-        local tToRange = math.huge
-        if closing > 1 then tToRange = math.max(reach, 0) / closing end
+        local tti = math.huge
+        if closing > 1 then tti = math.max(dist - deflectRange, 0) / closing end
 
-        -- Lead = press travel time (ping) + a small margin. That is how far ahead
-        -- of the ball entering range we must send the press for it to arrive in time.
-        local lead = (Config.PingComp and getPingSeconds() or 0) + (Config.LeadMs / 1000)
+        -- window = configured ms (+ live ping so the press arrives in time)
+        local windowSec = (Config.WindowMs / 1000) + (Config.PingComp and getPingSeconds() or 0)
 
-        local gateTarget = (not Config.TargetOnly) or targeting
-        local canParry =
-            Config.AutoParry
-            and gateTarget
-            and speed >= Config.MinSpeed
-            and closing > 0
+        local gateTarget = isTraining or (not Config.TargetOnly) or targeting
+        local incoming = gateTarget and closing > 0 and speed >= Config.MinSpeed
             and dist <= Config.MaxDistance
-            and tToRange <= lead
+
+        -- a clash = the ball oscillating right on top of us; spam inside ClashRange
+        local inClash  = incoming and dist <= Config.ClashRange
+        local inWindow = incoming and tti <= windowSec
+        local shouldFire = Config.AutoParry and (inWindow or (Config.SpamClash and inClash))
+
+        -- during a clash spam at SpamGapMs; otherwise one press per SafetyGapMs
+        local gap = (inClash and Config.SpamClash) and (Config.SpamGapMs / 1000)
+            or (Config.SafetyGapMs / 1000)
+
+        -- optional camera assist: face the incoming ball while it is close
+        if Config.AutoFace and incoming and dist <= 70 then faceBall(ball.Position) end
 
         -- ring color feedback
         if ring and ring.Parent and Config.Visualizer then
@@ -543,18 +626,20 @@ local function startLoop()
                 ring.Color = COLORS.flash
             elseif not targeting then
                 ring.Color = COLORS.white
-            elseif dist <= rad then
+            elseif inClash or inWindow then
                 ring.Color = COLORS.green
             else
                 ring.Color = COLORS.yellow
             end
         end
 
-        if canParry and (now - lastFire) >= Config.MinGap then
+        if shouldFire and (now - lastFire) >= gap then
             lastFire = now
             status.lastParry = now
             status.parries = status.parries + 1
-            task.defer(sendParry)
+            -- curve-aim only on a committed single press, not during rapid clash spam
+            local allowCurve = inWindow and not inClash
+            task.defer(function() sendParry(allowCurve) end)
         end
     end)
     Maid:conn(mainConn)
@@ -588,6 +673,9 @@ if UserInputService then
             Config.AutoParry = not Config.AutoParry
             if _G.__Phantom_SyncUI then _G.__Phantom_SyncUI() end
             saveConfig()
+        elseif inp.KeyCode == Enum.KeyCode.RightShift then
+            -- panic unload
+            Unload()
         end
     end))
 end
@@ -679,14 +767,30 @@ end
 
 -- ── COMBAT TAB ──────────────────────────────────────────────────────
 local Combat = Tab("Combat", "swords")
+
+-- Prominent unload right at the top (also bound to Right Shift).
+Button(Combat, {
+    name = "⛔  UNLOAD HUB",
+    description = "Instantly close the hub and undo every change. Hotkey: Right Shift.",
+    callback = function() Unload() end,
+})
+
 Section(Combat, "Autoparry")
 
 local autoToggle = Toggle(Combat, {
     name = "Autoparry",
-    description = "Deflect automatically when the ball is incoming and targeting you.",
+    description = "Deflect automatically. Presses only when the ball is about to reach you (inside the game's own ~0.3s parry-prediction window), so it never wastes the deflect cooldown.",
     value = Config.AutoParry,
     flag = "PH_AutoParry",
     callback = function(v) Config.AutoParry = v and true or false; saveConfig() end,
+})
+
+Toggle(Combat, {
+    name = "Clash spam",
+    description = "When the ball is right on top of you (a clash), press rapidly so the server counts your clicks. Only spams while the ball is genuinely close and incoming — never randomly.",
+    value = Config.SpamClash,
+    flag = "PH_SpamClash",
+    callback = function(v) Config.SpamClash = v and true or false; saveConfig() end,
 })
 
 Toggle(Combat, {
@@ -698,6 +802,14 @@ Toggle(Combat, {
 })
 
 Toggle(Combat, {
+    name = "Include lobby / training ball",
+    description = "Also auto-parry the practice ball in the lobby training area, not just ranked rounds.",
+    value = Config.IncludeTraining,
+    flag = "PH_IncludeTraining",
+    callback = function(v) Config.IncludeTraining = v and true or false; saveConfig() end,
+})
+
+Toggle(Combat, {
     name = "Ping compensation",
     description = "Add your live ping to the parry window so high latency still deflects in time.",
     value = Config.PingComp,
@@ -706,42 +818,32 @@ Toggle(Combat, {
 })
 
 Slider(Combat, {
-    name = "Lead (ms)",
-    description = "How early (on top of ping) to press before the ball reaches range. Raise if you still get clipped; lower if it fires too early and whiffs.",
-    range = { 0, 150 },
-    increment = 5,
+    name = "Parry window (ms)",
+    description = "Press when the ball is this close in TIME. The game predicts parries up to ~300ms ahead, so 200-280 is the sweet spot. Raise if you still get clipped; lower if it fires too early.",
+    range = { 100, 320 },
+    increment = 10,
     suffix = "ms",
-    value = Config.LeadMs,
-    flag = "PH_LeadMs",
-    callback = function(v) Config.LeadMs = tonumber(v) or Config.LeadMs; saveConfig() end,
+    value = Config.WindowMs,
+    flag = "PH_WindowMs",
+    callback = function(v) Config.WindowMs = tonumber(v) or Config.WindowMs; saveConfig() end,
 })
 
 Slider(Combat, {
-    name = "Min gap (ms)",
-    description = "Minimum time between presses — one per clash. Keep near the deflect cooldown (~800ms) to avoid double-blocking.",
-    range = { 300, 1500 },
-    increment = 50,
-    suffix = "ms",
-    value = math.floor(Config.MinGap * 1000),
-    flag = "PH_MinGap",
-    callback = function(v) Config.MinGap = (tonumber(v) or 800) / 1000; saveConfig() end,
-})
-
-Slider(Combat, {
-    name = "Max distance",
-    range = { 20, 200 },
-    increment = 5,
+    name = "Clash range",
+    description = "How close (studs) counts as a clash for rapid spam.",
+    range = { 10, 50 },
+    increment = 2,
     suffix = "studs",
-    value = Config.MaxDistance,
-    flag = "PH_MaxDist",
-    callback = function(v) Config.MaxDistance = tonumber(v) or Config.MaxDistance; saveConfig() end,
+    value = Config.ClashRange,
+    flag = "PH_ClashRange",
+    callback = function(v) Config.ClashRange = tonumber(v) or Config.ClashRange; saveConfig() end,
 })
 
 Button(Combat, {
     name = "Test parry (fire one deflect now)",
     description = "Fires one real deflect this instant to confirm input reaches the game.",
     callback = function()
-        local ok = sendParry()
+        local ok = sendParry(false)
         Notify("Test parry", ok and "Deflect fired." or "Deflect failed — ability instance not found.", 3)
     end,
 })
@@ -765,10 +867,19 @@ Dropdown(Combat, {
     end,
 })
 
+Section(Combat, "Aim assist")
+Toggle(Combat, {
+    name = "Auto-face ball",
+    description = "Turn the camera toward the incoming ball as it closes, so the deflect fires back down the line. Ignored while Auto Curve is on. Off by default.",
+    value = Config.AutoFace,
+    flag = "PH_AutoFace",
+    callback = function(v) Config.AutoFace = v and true or false; saveConfig() end,
+})
+
 Section(Combat, "Hub")
 Button(Combat, {
     name = "Unload hub",
-    description = "Close the hub and undo all changes.",
+    description = "Close the hub and undo all changes (same as Right Shift).",
     callback = function() Unload() end,
 })
 
@@ -886,10 +997,11 @@ task.spawn(function()
         if statusPara then
             local d = status.dist == math.huge and "—" or string.format("%.0f", status.dist)
             local content = string.format(
-                "Autoparry: %s\nTargeting you: %s\nBall speed: %.0f\nBall distance: %s studs\nParries sent: %d\nPing: %.0f ms",
+                "Autoparry: %s\nBall: %s\nTargeting you: %s\nBall speed: %.0f\nBall distance: %s studs\nParries sent: %d\nWindow: %d ms + ping\nPing: %.0f ms",
                 Config.AutoParry and "ON" or "OFF",
+                status.training and "LOBBY / training" or "ranked",
                 status.targeting and "YES" or "no",
-                status.speed, d, status.parries, getPingSeconds() * 1000)
+                status.speed, d, status.parries, Config.WindowMs, getPingSeconds() * 1000)
             pcall(function()
                 if statusPara.Set then statusPara:Set({ title = "Status", content = content })
                 elseif statusPara.SetValue then statusPara:SetValue(content) end
