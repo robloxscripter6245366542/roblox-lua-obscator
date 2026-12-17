@@ -267,7 +267,10 @@ local function getCurveTargetPos()
     return best and best.pos or nil
 end
 
--- Aim the camera at the curve target; returns a restore function (or nil).
+-- Aim the camera at the curve target for the deflect. Returns (cam, oldCFrame) so the
+-- caller restores it in the SAME frame, right after the Deflect call. The ability reads
+-- the camera synchronously when it builds the deflect direction, so the camera is only
+-- turned for the microseconds of that read — no visible camera flick.
 local function applyCurveAim()
     if not Config.AutoCurve then return nil end
     local cam = Workspace.CurrentCamera
@@ -276,13 +279,7 @@ local function applyCurveAim()
     if not tgt then return nil end
     local old = cam.CFrame
     pcall(function() cam.CFrame = CFrame.lookAt(old.Position, tgt) end)
-    -- restore shortly after so the game's own camera control resumes; the deflect
-    -- packets (sent immediately + ~0.03s later) both read the aimed direction.
-    return function()
-        task.delay(0.06, function() pcall(function()
-            if Workspace.CurrentCamera == cam then cam.CFrame = old end
-        end) end)
-    end
+    return cam, old
 end
 
 -- Turn the camera toward the incoming ball (horizontal only) so the camera-based
@@ -302,10 +299,14 @@ end
 -- clash where we spam presses and re-aiming every few ms would thrash the camera).
 local function sendParry(allowCurve)
     local ab = getDeflectAbility()
-    local restore = (allowCurve ~= false) and applyCurveAim() or nil
+    local cam, oldCF
+    if allowCurve ~= false then cam, oldCF = applyCurveAim() end
     local ok = false
     if ab then ok = pcall(function() ab:Deflect() end) end
-    if restore then restore() end
+    -- restore the camera in the same frame so the aim is invisible (no flick)
+    if cam and oldCF then
+        pcall(function() if Workspace.CurrentCamera == cam then cam.CFrame = oldCF end end)
+    end
     if ok then return true end
     return fallbackDeflect()
 end
@@ -526,6 +527,9 @@ end
 --// ══════════════════════════  CORE LOOP  ════════════════════════════
 local dead = false
 local lastFire = 0
+-- distance-based closing: measured from how fast the gap to the ball is shrinking,
+-- NOT from ForcedDirection (which curves on a homing ball and misreads as "not incoming").
+local prevDist, prevDistT, distCloseSmooth = nil, nil, 0
 local status = { targeting = false, speed = 0, dist = math.huge, lastParry = 0, parries = 0 }
 
 local function stepSignal()
@@ -567,11 +571,20 @@ local function startLoop()
         local off = hrp.Position - ball.Position
         local dist = off.Magnitude
 
-        -- closing speed toward us (positive = the ball is approaching)
-        local closing = 0
-        if dist > 0 and speed > 0.01 then
-            closing = vel:Dot(-off.Unit)
+        -- Closing speed from the ACTUAL change in distance (positive = the gap is
+        -- shrinking = the ball is coming at us). This is immune to ForcedDirection
+        -- curving on a homing ball, which previously misread a reaching ball as
+        -- "not incoming" and suppressed every press.
+        if prevDist and prevDistT then
+            local dt = now - prevDistT
+            if dt > 0 then
+                local raw = (prevDist - dist) / dt
+                local a = dt / (0.03 + dt)
+                distCloseSmooth = distCloseSmooth + (raw - distCloseSmooth) * a
+            end
         end
+        prevDist, prevDistT = dist, now
+        local closing = distCloseSmooth
 
         -- Targeting: ranked uses the sync-data target; the training ball is solo, so any
         -- incoming training ball counts as "targeting us".
@@ -594,9 +607,9 @@ local function startLoop()
             ring.CFrame = CFrame.new(hrp.Position)
         end
 
-        -- TIME-TO-IMPACT, measured to the real ~8.5-stud deflect range. The Deflect
-        -- ability predicts a parry up to ~0.3s ahead (ping-aware), so the winning move
-        -- is to press once time-to-impact drops INSIDE that window — never earlier.
+        -- TIME-TO-IMPACT to the real ~8.5-stud deflect range, from the distance-based
+        -- closing speed. The Deflect ability predicts a parry up to ~0.3s ahead, so the
+        -- winning move is to press once time-to-impact drops INSIDE that window.
         local deflectRange = getDeflectRange()
         local tti = math.huge
         if closing > 1 then tti = math.max(dist - deflectRange, 0) / closing end
@@ -605,12 +618,15 @@ local function startLoop()
         local windowSec = (Config.WindowMs / 1000) + (Config.PingComp and getPingSeconds() or 0)
 
         local gateTarget = isTraining or (not Config.TargetOnly) or targeting
-        local incoming = gateTarget and closing > 0 and speed >= Config.MinSpeed
-            and dist <= Config.MaxDistance
 
-        -- a clash = the ball oscillating right on top of us; spam inside ClashRange
-        local inClash  = incoming and dist <= Config.ClashRange
-        local inWindow = incoming and tti <= windowSec
+        -- A clash = the ball is physically on top of us. At that range you must be
+        -- mashing deflect regardless of which way the ball is momentarily heading, so
+        -- clash spam does NOT require a positive closing — only that we are the target
+        -- and the ball is moving (not a parked lobby ball).
+        local inClash = gateTarget and dist <= Config.ClashRange and speed >= Config.MinSpeed
+        -- The window fire DOES require the ball to be approaching and about to arrive.
+        local inWindow = gateTarget and closing > 0 and speed >= Config.MinSpeed
+            and dist <= Config.MaxDistance and tti <= windowSec
         local shouldFire = Config.AutoParry and (inWindow or (Config.SpamClash and inClash))
 
         -- during a clash spam at SpamGapMs; otherwise one press per SafetyGapMs
@@ -618,7 +634,7 @@ local function startLoop()
             or (Config.SafetyGapMs / 1000)
 
         -- optional camera assist: face the incoming ball while it is close
-        if Config.AutoFace and incoming and dist <= 70 then faceBall(ball.Position) end
+        if Config.AutoFace and gateTarget and closing > 0 and dist <= 70 then faceBall(ball.Position) end
 
         -- ring color feedback
         if ring and ring.Parent and Config.Visualizer then
