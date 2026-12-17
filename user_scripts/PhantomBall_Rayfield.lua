@@ -267,7 +267,10 @@ local function getCurveTargetPos()
     return best and best.pos or nil
 end
 
--- Aim the camera at the curve target; returns a restore function (or nil).
+-- Aim the camera at the curve target for the deflect. Returns (cam, oldCFrame) so the
+-- caller restores it in the SAME frame, right after the Deflect call. The ability reads
+-- the camera synchronously when it builds the deflect direction, so the camera is only
+-- turned for the microseconds of that read — no visible camera flick.
 local function applyCurveAim()
     if not Config.AutoCurve then return nil end
     local cam = Workspace.CurrentCamera
@@ -276,13 +279,7 @@ local function applyCurveAim()
     if not tgt then return nil end
     local old = cam.CFrame
     pcall(function() cam.CFrame = CFrame.lookAt(old.Position, tgt) end)
-    -- restore shortly after so the game's own camera control resumes; the deflect
-    -- packets (sent immediately + ~0.03s later) both read the aimed direction.
-    return function()
-        task.delay(0.06, function() pcall(function()
-            if Workspace.CurrentCamera == cam then cam.CFrame = old end
-        end) end)
-    end
+    return cam, old
 end
 
 -- Turn the camera toward the incoming ball (horizontal only) so the camera-based
@@ -302,10 +299,14 @@ end
 -- clash where we spam presses and re-aiming every few ms would thrash the camera).
 local function sendParry(allowCurve)
     local ab = getDeflectAbility()
-    local restore = (allowCurve ~= false) and applyCurveAim() or nil
+    local cam, oldCF
+    if allowCurve ~= false then cam, oldCF = applyCurveAim() end
     local ok = false
     if ab then ok = pcall(function() ab:Deflect() end) end
-    if restore then restore() end
+    -- restore the camera in the same frame so the aim is invisible (no flick)
+    if cam and oldCF then
+        pcall(function() if Workspace.CurrentCamera == cam then cam.CFrame = oldCF end end)
+    end
     if ok then return true end
     return fallbackDeflect()
 end
