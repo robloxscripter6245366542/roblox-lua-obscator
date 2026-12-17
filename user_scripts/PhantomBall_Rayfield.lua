@@ -76,16 +76,26 @@ end
 --// ═════════════════════════════  CONFIG  ════════════════════════════
 local Config = {
     AutoParry      = false,  -- master autoparry toggle
-    WindowMs       = 170,    -- base time-to-impact window (ms) before predicted contact
-    PingComp       = true,   -- add measured ping to the window
-    PingExtraMs    = 20,     -- safety margin added on top of ping (ms)
-    MaxDistance    = 110,    -- never parry a ball farther than this (studs)
+    LeadMs         = 45,     -- extra lead on top of ping before the ball reaches range (ms)
+    PingComp       = true,   -- add measured ping to the lead (press travel time)
+    MaxDistance    = 90,     -- outer safety cap; never press on a ball farther than this
     MinSpeed       = 5,      -- ignore a near-stationary ball (studs/s)
-    MinInterval    = 0.09,   -- min seconds between deflect calls
+    MinGap         = 0.80,   -- min seconds between deflect presses (= the ~1s deflect cooldown)
     TargetOnly     = true,   -- only parry when the ball is targeting us
     Visualizer     = true,   -- render the range ring
     FXClean        = false,  -- strip ballhit / slash effects
     ToggleKey      = "X",    -- keyboard toggle for autoparry
+    -- auto curve: aim your deflect at an enemy instead of straight ahead
+    AutoCurve      = false,
+    CurveTarget    = "Nearest",   -- Nearest | Lowest HP | Random
+    -- local ball skin (client-side appearance; only you see it)
+    BallSkinOn     = false,
+    BallColorName  = "Pink",      -- preset name, see BALL_PRESETS
+    BallRainbow    = false,
+    BallNeon       = true,
+    -- auto farm
+    AntiAFK        = false,   -- block the idle kick so farming runs unattended
+    AutoFarm       = false,   -- convenience: autoparry + anti-afk together
 }
 
 -- restore saved config if present
@@ -185,6 +195,17 @@ local function getDeflectAbility()
     return nil
 end
 
+-- The live deflect range (~8.5 studs). Passives/abilities can widen it, so read
+-- it live rather than hard-coding; fall back to the observed 8.5.
+local function getDeflectRange()
+    local ab = refs.Deflect or getDeflectAbility()
+    if ab then
+        local r = rawget(ab, "DeflectDistance") or rawget(ab, "BaseDistance")
+        if type(r) == "number" and r > 0 then return r end
+    end
+    return 8.5
+end
+
 -- Buffer-remote fallback deflect (used only if the ability instance is gone).
 local function fallbackDeflect()
     local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
@@ -203,13 +224,62 @@ local function fallbackDeflect()
     return pcall(function() did:FireServer(payload) end)
 end
 
--- Fire one real deflect.
+-- ── AUTO CURVE ──────────────────────────────────────────────────────
+-- The game builds the deflect direction from CurrentCamera.LookVector, so to
+-- curve the ball at an enemy we briefly aim the camera at them around the press
+-- and restore it. Returns the target's world position, or nil.
+local function getCurveTargetPos()
+    local ch = LocalPlayer.Character
+    local myHrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not myHrp then return nil end
+    local mode = Config.CurveTarget
+    local living = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local c = p.Character
+            local hrp = c and c:FindFirstChild("HumanoidRootPart")
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                living[#living + 1] = { hrp = hrp, hum = hum, dist = (hrp.Position - myHrp.Position).Magnitude }
+            end
+        end
+    end
+    if #living == 0 then return nil end
+    if mode == "Random" then return living[math.random(#living)].hrp.Position end
+    local best
+    for _, e in ipairs(living) do
+        local score = (mode == "Lowest HP") and e.hum.Health or e.dist
+        if not best or score < best.score then best = { pos = e.hrp.Position, score = score } end
+    end
+    return best and best.pos or nil
+end
+
+-- Aim the camera at the curve target; returns a restore function (or nil).
+local function applyCurveAim()
+    if not Config.AutoCurve then return nil end
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil end
+    local tgt = getCurveTargetPos()
+    if not tgt then return nil end
+    local old = cam.CFrame
+    pcall(function() cam.CFrame = CFrame.lookAt(old.Position, tgt) end)
+    -- restore shortly after so the game's own camera control resumes; the deflect
+    -- packets (sent immediately + ~0.03s later) both read the aimed direction.
+    return function()
+        task.delay(0.06, function() pcall(function()
+            if Workspace.CurrentCamera == cam then cam.CFrame = old end
+        end) end)
+    end
+end
+
+-- Fire one real deflect (with optional curve aim).
 local function sendParry()
     local ab = getDeflectAbility()
-    if ab then
-        local ok = pcall(function() ab:Deflect() end)
-        if ok then return true end
-    end
+    local restore = applyCurveAim()
+    local ok = false
+    if ab then ok = pcall(function() ab:Deflect() end) end
+    if restore then restore() end
+    if ok then return true end
     return fallbackDeflect()
 end
 
@@ -333,6 +403,59 @@ local function startFxClean()
     Maid:conn(fxConn)
 end
 
+--// ═══════════════════════  BALL SKIN (local) ════════════════════════
+-- Client-side ball appearance. The ball's real skin is server-owned, so this
+-- recolours/relights the ball only for you — it cannot grant an owned skin to
+-- other players. Applied on a loop because GameBall is replaced each round.
+local BALL_PRESETS = {
+    Pink   = Color3.fromRGB(255, 0, 180),  Red  = Color3.fromRGB(255, 45, 45),
+    Green  = Color3.fromRGB(45, 255, 130),  Blue = Color3.fromRGB(45, 140, 255),
+    White  = Color3.fromRGB(255, 255, 255), Gold = Color3.fromRGB(255, 200, 45),
+    Purple = Color3.fromRGB(170, 60, 255),  Cyan = Color3.fromRGB(0, 230, 255),
+    Black  = Color3.fromRGB(10, 10, 10),
+}
+local BALL_PRESET_NAMES = { "Pink","Red","Green","Blue","White","Gold","Purple","Cyan","Black" }
+
+local skinLoopStarted = false
+local function startSkinLoop()
+    if skinLoopStarted then return end
+    skinLoopStarted = true
+    task.spawn(function()
+        local hue = 0
+        while not dead do
+            task.wait(0.08)
+            if Config.BallSkinOn then
+                local ball = getBall()
+                if ball then
+                    pcall(function()
+                        if Config.BallRainbow then
+                            hue = (hue + 0.015) % 1
+                            ball.Color = Color3.fromHSV(hue, 1, 1)
+                        else
+                            ball.Color = BALL_PRESETS[Config.BallColorName] or BALL_PRESETS.Pink
+                        end
+                        ball.Material = Config.BallNeon and Enum.Material.Neon or Enum.Material.SmoothPlastic
+                    end)
+                end
+            end
+        end
+    end)
+end
+
+--// ═══════════════════════════  ANTI-AFK  ════════════════════════════
+local afkConn
+local function startAntiAFK()
+    if afkConn then return end
+    local okV, VU = pcall(function() return game:GetService("VirtualUser") end)
+    if not (okV and VU) then return end
+    afkConn = LocalPlayer.Idled:Connect(function()
+        if not Config.AntiAFK then return end
+        pcall(function() VU:CaptureController() end)
+        pcall(function() VU:ClickButton2(Vector2.new()) end)
+    end)
+    Maid:conn(afkConn)
+end
+
 --// ══════════════════════════  CORE LOOP  ════════════════════════════
 local dead = false
 local lastFire = 0
@@ -390,15 +513,20 @@ local function startLoop()
         -- closing speed toward us (positive = approaching)
         local closing = 0
         if dist > 0 and speed > 0.01 then
-            closing = vel:Dot(-off.Unit)  -- -off points ball->player
+            closing = vel:Dot(-off.Unit)  -- component of ball velocity toward us
         end
 
-        local tImpact = math.huge
-        if closing > 1 then tImpact = dist / closing end
+        -- Time until the ball enters the REAL deflect range (~8.5 studs), not the
+        -- player centre. We press as the ball is about to be in range — pressing
+        -- any earlier just burns the ~1s deflect cooldown on an out-of-range ball.
+        local deflectRange = getDeflectRange()
+        local reach = dist - deflectRange
+        local tToRange = math.huge
+        if closing > 1 then tToRange = math.max(reach, 0) / closing end
 
-        -- parry window: base + (ping + margin) if comp enabled
-        local window = Config.WindowMs / 1000
-        if Config.PingComp then window = window + getPingSeconds() + (Config.PingExtraMs / 1000) end
+        -- Lead = press travel time (ping) + a small margin. That is how far ahead
+        -- of the ball entering range we must send the press for it to arrive in time.
+        local lead = (Config.PingComp and getPingSeconds() or 0) + (Config.LeadMs / 1000)
 
         local gateTarget = (not Config.TargetOnly) or targeting
         local canParry =
@@ -407,7 +535,7 @@ local function startLoop()
             and speed >= Config.MinSpeed
             and closing > 0
             and dist <= Config.MaxDistance
-            and tImpact <= window
+            and tToRange <= lead
 
         -- ring color feedback
         if ring and ring.Parent and Config.Visualizer then
@@ -422,7 +550,7 @@ local function startLoop()
             end
         end
 
-        if canParry and (now - lastFire) >= Config.MinInterval then
+        if canParry and (now - lastFire) >= Config.MinGap then
             lastFire = now
             status.lastParry = now
             status.parries = status.parries + 1
@@ -467,6 +595,8 @@ end
 --// ═══════════════════════════  START CORE  ══════════════════════════
 makeRing()
 startLoop()
+startSkinLoop()
+startAntiAFK()
 if Config.FXClean then startFxClean() end
 
 --// ═══════════════════════════  RAYFIELD GEN 2  ═════════════════════
@@ -541,6 +671,11 @@ local function Paragraph(tab, props)
     local ok2, h2 = pcall(function() return tab:CreateText(props) end)
     return ok2 and h2 or nil
 end
+local function Dropdown(tab, props)
+    if not tab then return nil end
+    local ok, h = pcall(function() return tab:CreateDropdown(props) end)
+    return ok and h or nil
+end
 
 -- ── COMBAT TAB ──────────────────────────────────────────────────────
 local Combat = Tab("Combat", "swords")
@@ -571,13 +706,25 @@ Toggle(Combat, {
 })
 
 Slider(Combat, {
-    name = "Parry window (ms)",
-    range = { 60, 400 },
+    name = "Lead (ms)",
+    description = "How early (on top of ping) to press before the ball reaches range. Raise if you still get clipped; lower if it fires too early and whiffs.",
+    range = { 0, 150 },
     increment = 5,
     suffix = "ms",
-    value = Config.WindowMs,
-    flag = "PH_WindowMs",
-    callback = function(v) Config.WindowMs = tonumber(v) or Config.WindowMs; saveConfig() end,
+    value = Config.LeadMs,
+    flag = "PH_LeadMs",
+    callback = function(v) Config.LeadMs = tonumber(v) or Config.LeadMs; saveConfig() end,
+})
+
+Slider(Combat, {
+    name = "Min gap (ms)",
+    description = "Minimum time between presses — one per clash. Keep near the deflect cooldown (~800ms) to avoid double-blocking.",
+    range = { 300, 1500 },
+    increment = 50,
+    suffix = "ms",
+    value = math.floor(Config.MinGap * 1000),
+    flag = "PH_MinGap",
+    callback = function(v) Config.MinGap = (tonumber(v) or 800) / 1000; saveConfig() end,
 })
 
 Slider(Combat, {
@@ -596,6 +743,25 @@ Button(Combat, {
     callback = function()
         local ok = sendParry()
         Notify("Test parry", ok and "Deflect fired." or "Deflect failed — ability instance not found.", 3)
+    end,
+})
+
+Section(Combat, "Auto Curve")
+Toggle(Combat, {
+    name = "Auto curve",
+    description = "Aim your deflect at an enemy instead of straight ahead (briefly points the camera at the target as it fires).",
+    value = Config.AutoCurve,
+    flag = "PH_AutoCurve",
+    callback = function(v) Config.AutoCurve = v and true or false; saveConfig() end,
+})
+Dropdown(Combat, {
+    name = "Curve target",
+    options = { "Nearest", "Lowest HP", "Random" },
+    value = Config.CurveTarget,
+    flag = "PH_CurveTarget",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.CurveTarget = v; saveConfig() end
     end,
 })
 
@@ -633,6 +799,70 @@ Toggle(Visuals, {
         saveConfig()
     end,
 })
+
+-- ── BALL (SKIN) TAB ─────────────────────────────────────────────────
+local Ball = Tab("Ball", "palette")
+Section(Ball, "Ball skin (local — only you see it)")
+Toggle(Ball, {
+    name = "Custom ball appearance",
+    description = "Recolour / relight the ball on your client. The real skin is server-owned, so this is visible only to you.",
+    value = Config.BallSkinOn,
+    flag = "PH_BallSkinOn",
+    callback = function(v) Config.BallSkinOn = v and true or false; startSkinLoop(); saveConfig() end,
+})
+Dropdown(Ball, {
+    name = "Colour",
+    options = BALL_PRESET_NAMES,
+    value = Config.BallColorName,
+    flag = "PH_BallColor",
+    callback = function(sel)
+        local v = type(sel) == "table" and sel[1] or sel
+        if v then Config.BallColorName = v; saveConfig() end
+    end,
+})
+Toggle(Ball, {
+    name = "Rainbow",
+    description = "Cycle the ball through the colour wheel (overrides the colour choice).",
+    value = Config.BallRainbow,
+    flag = "PH_BallRainbow",
+    callback = function(v) Config.BallRainbow = v and true or false; saveConfig() end,
+})
+Toggle(Ball, {
+    name = "Neon glow",
+    description = "Give the ball a neon (glowing) material.",
+    value = Config.BallNeon,
+    flag = "PH_BallNeon",
+    callback = function(v) Config.BallNeon = v and true or false; saveConfig() end,
+})
+
+-- ── FARM TAB ────────────────────────────────────────────────────────
+local Farm = Tab("Farm", "trophy")
+Section(Farm, "Auto farm")
+Toggle(Farm, {
+    name = "Auto farm (wins + kills)",
+    description = "Turns on autoparry and anti-AFK together so you keep deflecting and farming rounds while away.",
+    value = Config.AutoFarm,
+    flag = "PH_AutoFarm",
+    callback = function(v)
+        Config.AutoFarm = v and true or false
+        if Config.AutoFarm then
+            Config.AutoParry = true
+            Config.AntiAFK = true
+            startAntiAFK()
+            if _G.__Phantom_SyncUI then _G.__Phantom_SyncUI() end
+        end
+        saveConfig()
+    end,
+})
+Toggle(Farm, {
+    name = "Anti-AFK",
+    description = "Block the 20-minute idle kick so farming runs unattended.",
+    value = Config.AntiAFK,
+    flag = "PH_AntiAFK",
+    callback = function(v) Config.AntiAFK = v and true or false; startAntiAFK(); saveConfig() end,
+})
+Paragraph(Farm, { title = "How farming works",
+    content = "Phantom Ball rewards Wins/Kills/Streak for surviving rounds. Auto farm keeps autoparry deflecting every clash and anti-AFK prevents the idle kick, so you accumulate wins and kills hands-free. Keep the game window open." })
 
 -- ── STATUS TAB ──────────────────────────────────────────────────────
 local Info = Tab("Status", "activity")
