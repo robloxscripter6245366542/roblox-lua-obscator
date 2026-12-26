@@ -24,12 +24,131 @@ local S = {
 	errorPopups = {},
 	rules = {}, ruleSeq = 0,
 	builtinStates = {},
+	autoBypass = true,
+	autoClickEnabled = true,
+	autoClickInterval = 0.3,
+	extractedKeys = {},
+	keysCopied = {},
+	foundKeyUrls = {},
+	bypassActive = false,
+	lastAutoClick = 0,
+	autoScanRunning = false,
+	totalBypassed = 0,
+	linkvertisePatterns = {},
 }
 
 local KEY_CANDIDATES = {
 	"", " ", "test", "admin", "key", "1234", "junkie", "jnkie",
 	"JUNKIE", "Junkie", "free", "premium", "Breadware",
+	"bypass", "BYPASS", "unlock", "UNLOCK", "verify", "VERIFY",
+	"getkey", "GETKEY", "nokey", "fullaccess", "vip", "VIP",
+	"master", "MASTER", "owner", "OWNER", "dev", "DEV",
+	"paid", "PAID", "pro", "PRO", "real", "REAL",
+	"hwid", "HWID", "script", "SCRIPT", "executor", "EXECUTOR",
+	"xeno", "Xeno", "XENO", "fluxus", "Fluxus", "FLUXUS",
+	"delta", "Delta", "DELTA", "hydrogen", "Hydrogen", "HYDROGEN",
+	"arceus", "Arceus", "ARCEUS", "krnl", "KRNL", "synapse",
+	"true", "TRUE", "1", "yes", "YES", "allow", "ALLOW",
+	"access", "ACCESS", "granted", "GRANTED", "valid", "VALID",
+	"confirmed", "CONFIRMED", "activated", "ACTIVATED",
 }
+
+local KEY_EXTRACT_PATTERNS = {
+	'"key"%s*:%s*"([^"]+)"',
+	'"Key"%s*:%s*"([^"]+)"',
+	'"KEY"%s*:%s*"([^"]+)"',
+	'"token"%s*:%s*"([^"]+)"',
+	'"Token"%s*:%s*"([^"]+)"',
+	'"access_key"%s*:%s*"([^"]+)"',
+	'"accessKey"%s*:%s*"([^"]+)"',
+	'"script_key"%s*:%s*"([^"]+)"',
+	'"scriptKey"%s*:%s*"([^"]+)"',
+	'"hwid_key"%s*:%s*"([^"]+)"',
+	'"license"%s*:%s*"([^"]+)"',
+	'"License"%s*:%s*"([^"]+)"',
+	'"code"%s*:%s*"([^"]+)"',
+	'"Code"%s*:%s*"([^"]+)"',
+	'"pass"%s*:%s*"([^"]+)"',
+	'"password"%s*:%s*"([^"]+)"',
+	'"secret"%s*:%s*"([^"]+)"',
+	'"auth"%s*:%s*"([^"]+)"',
+	'"unlock"%s*:%s*"([^"]+)"',
+	'"verify"%s*:%s*"([^"]+)"',
+	'"getkey"%s*:%s*"([^"]+)"',
+	'"checkpoint"%s*:%s*"([^"]+)"',
+	'key=([%w%-_%.]+)',
+	'token=([%w%-_%.]+)',
+	'access=([%w%-_%.]+)',
+}
+
+local BYPASS_URL_PATTERNS = {
+	"linkvertise", "link%-to", "loot%-link", "lootlink",
+	"mobile%-gate", "gateway%.spdm", "flux%.li", "fluxus%.dev",
+	"bstlar", "boost%.ink", "social%-unlock", "sub2get",
+	"sub2unlock", "rekonise", "pandadevelopment", "keyrblx",
+	"getkey", "keyauth", "auth%.gg",
+}
+
+local function isKeyUrl(url)
+	if type(url) ~= "string" then return false end
+	local lower = url:lower()
+	for _, pat in ipairs(BYPASS_URL_PATTERNS) do
+		if lower:find(pat, 1, true) then return true end
+	end
+	if lower:find("key") or lower:find("auth") or lower:find("verify")
+		or lower:find("license") or lower:find("check") or lower:find("validate")
+		or lower:find("gate") or lower:find("token") then
+		return true
+	end
+	return false
+end
+
+local function extractKeysFromBody(body, url)
+	if type(body) ~= "string" or #body == 0 then return {} end
+	local found = {}
+	for _, pattern in ipairs(KEY_EXTRACT_PATTERNS) do
+		for key in body:gmatch(pattern) do
+			if #key >= 2 and #key <= 512 and not key:find("^%s*$") then
+				found[key] = true
+			end
+		end
+	end
+	local decoded = body:match('^%s*{') ~= nil
+	if decoded then
+		pcall(function()
+			local data = HttpService:JSONDecode(body)
+			if type(data) == "table" then
+				local function scanTable(t, depth)
+					if depth > 5 then return end
+					for k, v in pairs(t) do
+						local ks = tostring(k):lower()
+						if type(v) == "string" and #v >= 2 and #v <= 512 then
+							if ks:find("key") or ks:find("token") or ks:find("code")
+								or ks:find("pass") or ks:find("secret") or ks:find("license")
+								or ks:find("auth") or ks:find("unlock") or ks:find("access") then
+								found[v] = true
+							end
+						elseif type(v) == "table" then
+							scanTable(v, depth + 1)
+						end
+					end
+				end
+				scanTable(data, 0)
+			end
+		end)
+	end
+	return found
+end
+
+local function trySetClipboard(text)
+	local ok = pcall(function()
+		if setclipboard then setclipboard(text)
+		elseif toclipboard then toclipboard(text)
+		elseif set_clipboard then set_clipboard(text)
+		end
+	end)
+	return ok
+end
 
 local BUILTIN_RULES = {
 	{ id = "B_tier_free",      kind = "body", pattern = '"tier"%s*:%s*"free"',            replacement = '"tier":"full"',     label = 'tier "free" -> "full"' },
@@ -47,6 +166,28 @@ local BUILTIN_RULES = {
 	{ id = "B_notfull",        kind = "body", pattern = '"skipped"%s*:%s*"not a full key"', replacement = '"skipped":""',    label = 'Remove not a full key' },
 	{ id = "B_msg_key",        kind = "body", pattern = '"msg"%s*:%s*"[^"]*KEY[^"]*"',   replacement = '"msg":""',          label = 'Remove msg KEY REJECTED' },
 	{ id = "B_url_xeno",       kind = "url",  pattern = "e=Xeno",                         replacement = "e=Real",            label = 'URL e=Xeno -> e=Real' },
+	{ id = "B_verified_false", kind = "body", pattern = '"verified"%s*:%s*false',          replacement = '"verified":true',   label = 'verified false -> true' },
+	{ id = "B_auth_false",     kind = "body", pattern = '"authenticated"%s*:%s*false',     replacement = '"authenticated":true', label = 'authenticated false -> true' },
+	{ id = "B_active_false",   kind = "body", pattern = '"active"%s*:%s*false',            replacement = '"active":true',     label = 'active false -> true' },
+	{ id = "B_expired_true",   kind = "body", pattern = '"expired"%s*:%s*true',            replacement = '"expired":false',   label = 'expired true -> false' },
+	{ id = "B_whitelisted_f",  kind = "body", pattern = '"whitelisted"%s*:%s*false',       replacement = '"whitelisted":true', label = 'whitelisted false -> true' },
+	{ id = "B_hwid_banned",    kind = "body", pattern = '"hwid_banned"%s*:%s*true',        replacement = '"hwid_banned":false', label = 'hwid_banned true -> false' },
+	{ id = "B_blacklisted",    kind = "body", pattern = '"blacklisted"%s*:%s*true',        replacement = '"blacklisted":false', label = 'blacklisted true -> false' },
+	{ id = "B_licensed_f",     kind = "body", pattern = '"licensed"%s*:%s*false',          replacement = '"licensed":true',   label = 'licensed false -> true' },
+	{ id = "B_key_valid_f",    kind = "body", pattern = '"key_valid"%s*:%s*false',         replacement = '"key_valid":true',  label = 'key_valid false -> true' },
+	{ id = "B_keyValid_f",     kind = "body", pattern = '"keyValid"%s*:%s*false',          replacement = '"keyValid":true',   label = 'keyValid false -> true' },
+	{ id = "B_access_denied",  kind = "body", pattern = '"access"%s*:%s*"denied"',         replacement = '"access":"granted"', label = 'access "denied" -> "granted"' },
+	{ id = "B_status_expired", kind = "body", pattern = '"status"%s*:%s*"expired"',        replacement = '"status":"active"', label = 'status "expired" -> "active"' },
+	{ id = "B_status_invalid", kind = "body", pattern = '"status"%s*:%s*"invalid"',        replacement = '"status":"valid"',  label = 'status "invalid" -> "valid"' },
+	{ id = "B_status_banned",  kind = "body", pattern = '"status"%s*:%s*"banned"',         replacement = '"status":"active"', label = 'status "banned" -> "active"' },
+	{ id = "B_status_free",    kind = "body", pattern = '"status"%s*:%s*"free"',           replacement = '"status":"premium"', label = 'status "free" -> "premium"' },
+	{ id = "B_level_free",     kind = "body", pattern = '"level"%s*:%s*"free"',            replacement = '"level":"premium"', label = 'level "free" -> "premium"' },
+	{ id = "B_rank_free",      kind = "body", pattern = '"rank"%s*:%s*"free"',             replacement = '"rank":"premium"',  label = 'rank "free" -> "premium"' },
+	{ id = "B_role_user",      kind = "body", pattern = '"role"%s*:%s*"user"',             replacement = '"role":"admin"',    label = 'role "user" -> "admin"' },
+	{ id = "B_trial_true",     kind = "body", pattern = '"isTrial"%s*:%s*true',            replacement = '"isTrial":false',   label = 'isTrial true -> false' },
+	{ id = "B_cooldown",       kind = "body", pattern = '"cooldown"%s*:%s*%d+',            replacement = '"cooldown":0',      label = 'cooldown -> 0' },
+	{ id = "B_uses_left",      kind = "body", pattern = '"uses_left"%s*:%s*0',             replacement = '"uses_left":999',   label = 'uses_left 0 -> 999' },
+	{ id = "B_remaining_0",    kind = "body", pattern = '"remaining"%s*:%s*0',             replacement = '"remaining":999',   label = 'remaining 0 -> 999' },
 }
 
 local THEME = {
@@ -1188,9 +1329,38 @@ local function makeHttpWrapper(origFn)
 			if type(r) == "table" and r.Body then
 				local origBody = tostring(r.Body)
 				local newBody, applied = rewriteBody(origBody, opts and opts.Url, "response")
-				if #applied > 0 then r.Body = newBody end
+				if #applied > 0 then
+					r.Body = newBody
+					S.totalBypassed += #applied
+				end
 				recordHttp(opts and opts.Method, opts and opts.Url,
 					r.StatusCode, #origBody, origBody, applied, reqBody, reqApplied)
+
+				if S.autoBypass then
+					local url = opts and opts.Url or ""
+					local keys = extractKeysFromBody(origBody, url)
+					for key, _ in pairs(keys) do
+						if not S.extractedKeys[key] then
+							S.extractedKeys[key] = { url = url, ts = now() }
+							logMsg("[AUTO-KEY] Extracted: " .. key:sub(1, 80), Color3.fromRGB(0, 255, 160))
+							trySetClipboard(key)
+							logMsg("[AUTO-KEY] Copied to clipboard!", Color3.fromRGB(0, 255, 255))
+							for _, box in ipairs(S.keyBoxes) do
+								pcall(function() box.Text = key end)
+							end
+							pcall(function()
+								local g = getgenv()
+								g.SCRIPT_KEY = key; g.Key = key; g.key = key
+								g.KEY = key; g.ScriptKey = key; g.script_key = key
+							end)
+							logMsg("[AUTO-KEY] Injected into all key boxes + globals", Color3.fromRGB(0, 255, 160))
+						end
+					end
+					if isKeyUrl(url) and not S.foundKeyUrls[url] then
+						S.foundKeyUrls[url] = true
+						logMsg("[KEY-URL] Detected key endpoint: " .. url:sub(1, 100), Color3.fromRGB(255, 200, 0))
+					end
+				end
 			else
 				recordHttp(opts and opts.Method, opts and opts.Url,
 					r and r.StatusCode, 0, "", nil, reqBody, reqApplied)
@@ -1244,8 +1414,18 @@ end
 local function spoofExecutor()
 	pcall(function()
 		local g = getgenv()
-		g.identifyexecutor = function() return "Real", "1.0" end
-		g.getexecutorname = function() return "Real" end
+		g.identifyexecutor = function() return "Wave", "5.0" end
+		g.getexecutorname = function() return "Wave" end
+		g.is_sirhurt_closure = true
+		g.KRNL_LOADED = true
+		g.syn = g.syn or { protect_gui = function() end, request = g.request }
+		g.gethui = g.gethui or function() return CoreGui end
+		g.isfile = g.isfile or function() return false end
+		g.readfile = g.readfile or function() return "" end
+		g.writefile = g.writefile or function() end
+		g.delfile = g.delfile or function() end
+		g.isfolder = g.isfolder or function() return false end
+		g.makefolder = g.makefolder or function() end
 	end)
 end
 
@@ -1900,8 +2080,8 @@ local function buildUI()
 
 	local main = Instance.new("Frame")
 	main.Name = "Main"
-	main.Size = UDim2.new(0, 560, 0, 440)
-	main.Position = UDim2.new(0.5, -280, 0.5, -220)
+	main.Size = UDim2.new(0, 580, 0, 500)
+	main.Position = UDim2.new(0.5, -290, 0.5, -250)
 	main.BackgroundColor3 = THEME.winBg
 	main.BorderSizePixel = 0
 	main.Active = false
@@ -1944,7 +2124,7 @@ local function buildUI()
 	title.Size = UDim2.new(1, -70, 1, 0)
 	title.Position = UDim2.new(0, 12, 0, 0)
 	title.BackgroundTransparency = 1
-	title.Text = "HTTP Modifier 10.9"
+	title.Text = "HTTP Modifier 11.0 - Auto Bypass"
 	title.TextColor3 = Color3.fromRGB(205, 190, 250)
 	title.Font = Enum.Font.GothamBold
 	title.TextSize = 14
@@ -2072,10 +2252,88 @@ local function buildUI()
 	httpBtn.Parent = main
 	applyBtnStyle(httpBtn, THEME.btnGreen, 6)
 
+	local bypassBtn = Instance.new("TextButton")
+	bypassBtn.Name = "BypassBtn"
+	bypassBtn.Size = UDim2.new(0, 118, 0, 30)
+	bypassBtn.Position = UDim2.new(0, 364, 0, 128)
+	bypassBtn.Text = "Auto Bypass: ON"
+	bypassBtn.Font = Enum.Font.GothamBold
+	bypassBtn.TextSize = 11
+	bypassBtn.Parent = main
+	applyBtnStyle(bypassBtn, THEME.btnGreen, 6)
+
+	bypassBtn.MouseButton1Click:Connect(function()
+		S.autoBypass = not S.autoBypass
+		S.autoClickEnabled = S.autoBypass
+		bypassBtn.Text = S.autoBypass and "Auto Bypass: ON" or "Auto Bypass: OFF"
+		local preset = S.autoBypass and THEME.btnGreen or THEME.btnRed
+		bypassBtn.BackgroundColor3 = preset.bg
+		bypassBtn.TextColor3 = preset.txt
+		local st = bypassBtn:FindFirstChildOfClass("UIStroke")
+		if st then st.Color = preset.bd end
+		logMsg(S.autoBypass and "[BYPASS] Auto-bypass ENABLED" or "[BYPASS] Auto-bypass DISABLED",
+			S.autoBypass and Color3.fromRGB(0, 255, 160) or Color3.fromRGB(255, 120, 120))
+	end)
+
+	local keysBtn = Instance.new("TextButton")
+	keysBtn.Name = "KeysBtn"
+	keysBtn.Size = UDim2.new(0, 82, 0, 30)
+	keysBtn.Position = UDim2.new(0, 490, 0, 128)
+	keysBtn.Text = "Keys (0)"
+	keysBtn.Font = Enum.Font.GothamBold
+	keysBtn.TextSize = 11
+	keysBtn.Parent = main
+	applyBtnStyle(keysBtn, THEME.btnAmber, 6)
+
+	keysBtn.MouseButton1Click:Connect(function()
+		local keys = {}
+		for key, info in pairs(S.extractedKeys) do
+			keys[#keys+1] = string.format("%s  (from: %s)", key, (info.url or "?"):sub(1, 60))
+		end
+		if #keys == 0 then
+			logMsg("[KEYS] No keys extracted yet", Color3.fromRGB(255, 200, 120))
+			return
+		end
+		local all = table.concat(keys, "\n")
+		trySetClipboard(all)
+		logMsg(string.format("[KEYS] %d keys copied to clipboard!", #keys), Color3.fromRGB(0, 255, 255))
+		showTextWindow("Extracted Keys (" .. #keys .. ")", all)
+	end)
+
+	local statusBar = Instance.new("TextLabel")
+	statusBar.Name = "StatusBar"
+	statusBar.Size = UDim2.new(1, -24, 0, 22)
+	statusBar.Position = UDim2.new(0, 12, 0, 164)
+	statusBar.BackgroundColor3 = Color3.fromRGB(16, 24, 16)
+	statusBar.TextColor3 = Color3.fromRGB(0, 220, 120)
+	statusBar.Font = Enum.Font.Code
+	statusBar.TextSize = 10
+	statusBar.Text = "  BYPASS: Ready | Keys: 0 | Rewrites: 0 | Buttons: 0"
+	statusBar.TextXAlignment = Enum.TextXAlignment.Left
+	statusBar.Parent = main
+	local sbc = Instance.new("UICorner"); sbc.CornerRadius = UDim.new(0, 4); sbc.Parent = statusBar
+	addStroke(statusBar, Color3.fromRGB(0, 80, 40), 0.3)
+
+	task.spawn(function()
+		while main and main.Parent do
+			task.wait(0.5)
+			local keyCount = 0
+			for _ in pairs(S.extractedKeys) do keyCount += 1 end
+			keysBtn.Text = "Keys (" .. keyCount .. ")"
+			statusBar.Text = string.format(
+				"  BYPASS: %s | Keys: %d | Rewrites: %d | Buttons: %d | Boxes: %d",
+				S.autoBypass and "ACTIVE" or "OFF",
+				keyCount, S.totalBypassed,
+				#S.confirmButtons, #S.keyBoxes
+			)
+			statusBar.TextColor3 = S.autoBypass and Color3.fromRGB(0, 220, 120) or Color3.fromRGB(255, 120, 100)
+		end
+	end)
+
 	local logContainer = Instance.new("Frame")
 	logContainer.Name = "LogContainer"
-	logContainer.Size = UDim2.new(1, -24, 1, -180)
-	logContainer.Position = UDim2.new(0, 12, 0, 168)
+	logContainer.Size = UDim2.new(1, -24, 1, -206)
+	logContainer.Position = UDim2.new(0, 12, 0, 192)
 	logContainer.BackgroundColor3 = THEME.panelBg
 	logContainer.BorderSizePixel = 0
 	logContainer.ClipsDescendants = true
@@ -2154,7 +2412,8 @@ local function buildUI()
 	end
 
 	return { gui = gui, main = main, loadBox = loadBox, runBtn = runBtn,
-		srcBtn = srcBtn, httpBtn = httpBtn,
+		srcBtn = srcBtn, httpBtn = httpBtn, bypassBtn = bypassBtn,
+		keysBtn = keysBtn, statusBar = statusBar,
 		log = log, logFrame = logFrame }
 end
 
@@ -2271,8 +2530,14 @@ end
 
 local function scanForConfirmAndKey()
 	local found = { buttons = {}, boxes = {} }
-	local KEYWORDS = { "verify", "confirm", "submit", "check", "continue", "enter", "login", "key", "unlock" }
-	local KEYWORDS_KO = { "확인", "검증", "제출", "로그인", "계속", "해제" }
+	local KEYWORDS = {
+		"verify", "confirm", "submit", "check", "continue", "enter", "login", "key", "unlock",
+		"getkey", "get key", "checkpoint", "redeem", "activate", "validate", "proceed",
+		"bypass", "access", "claim", "start", "execute", "load", "inject", "run",
+		"connect", "authorize", "authenticate", "whitelist", "approve", "accept",
+		"done", "next", "finish", "complete", "go", "open",
+	}
+	local KEYWORDS_KO = { "확인", "검증", "제출", "로그인", "계속", "해제", "시작", "실행" }
 	for _, root in ipairs(S.targetRoots) do
 		local ok, desc = pcall(function() return root:GetDescendants() end)
 		if ok and desc then
@@ -2351,29 +2616,119 @@ local function scanErrorPopups()
 	end
 end
 
-local function startRescanLoop()
-	task.spawn(function()
-		for i = 1, 10 do
-			task.wait(1.0)
-			if not S.running then break end
-			local scan = scanForConfirmAndKey()
-			for _, btn in ipairs(scan.buttons) do attachButton(btn) end
-			if #scan.boxes > #S.keyBoxes then S.keyBoxes = scan.boxes end
-			scanErrorPopups()
-		end
-	end)
+local function autoClickButtons()
+	if not S.autoClickEnabled or not S.running then return end
+	local t = now()
+	if t - S.lastAutoClick < S.autoClickInterval then return end
+	S.lastAutoClick = t
+	for _, btn in ipairs(S.confirmButtons) do
+		pcall(function()
+			if btn and btn.Parent and btn.Visible ~= false then
+				btn.MouseButton1Click:Fire()
+				logMsg("[AUTO-CLICK] " .. (btn.Text or btn.Name or "?"):sub(1, 40), Color3.fromRGB(0, 200, 255))
+			end
+		end)
+	end
 end
 
-local function tryInjectKeyCandidate()
+local function autoInjectAllKeys()
 	if #S.keyBoxes == 0 then return end
+	local bestKey = nil
+	for key, info in pairs(S.extractedKeys) do
+		if #key > 2 then bestKey = key; break end
+	end
+	if bestKey then
+		for _, box in ipairs(S.keyBoxes) do
+			pcall(function() box.Text = bestKey end)
+		end
+		pcall(function()
+			local g = getgenv()
+			g.SCRIPT_KEY = bestKey; g.Key = bestKey; g.key = bestKey
+			g.KEY = bestKey; g.ScriptKey = bestKey; g.script_key = bestKey
+		end)
+		return
+	end
 	local idx = (S.clicks % #KEY_CANDIDATES) + 1
 	local val = KEY_CANDIDATES[idx]
 	for _, box in ipairs(S.keyBoxes) do pcall(function() box.Text = val end) end
 	pcall(function()
 		local g = getgenv()
 		g.SCRIPT_KEY = val; g.Key = val; g.key = val
+		g.KEY = val; g.ScriptKey = val; g.script_key = val
 	end)
-	logMsg(string.format("Injected key candidate: %q", val), Color3.fromRGB(200, 160, 255))
+end
+
+local function dismissErrorPopups()
+	for _, root in ipairs(S.targetRoots) do
+		local ok, desc = pcall(function() return root:GetDescendants() end)
+		if ok and desc then
+			for _, inst in ipairs(desc) do
+				if not isOwnInstance(inst) then
+					local okB, isBtn = pcall(function() return inst:IsA("TextButton") end)
+					if okB and isBtn then
+						local t = (inst.Text or ""):lower()
+						if t == "ok" or t == "close" or t == "dismiss" or t == "retry"
+							or t == "try again" or t == "continue" or t == "proceed" then
+							pcall(function()
+								if inst.Visible ~= false and inst.Parent and inst.Parent.Visible ~= false then
+									inst.MouseButton1Click:Fire()
+									logMsg("[AUTO-DISMISS] " .. inst.Text:sub(1, 30), Color3.fromRGB(255, 200, 100))
+								end
+							end)
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+local function startRescanLoop()
+	if S.autoScanRunning then return end
+	S.autoScanRunning = true
+	task.spawn(function()
+		local cycle = 0
+		while S.running do
+			cycle += 1
+			task.wait(cycle <= 20 and 0.5 or 1.5)
+			if not S.running then break end
+
+			S.targetRoots = findTargetRoots()
+			local scan = scanForConfirmAndKey()
+			for _, btn in ipairs(scan.buttons) do attachButton(btn) end
+			if #scan.boxes > #S.keyBoxes then S.keyBoxes = scan.boxes end
+			scanErrorPopups()
+
+			if S.autoBypass then
+				autoInjectAllKeys()
+				if S.autoClickEnabled and cycle <= 30 then
+					autoClickButtons()
+				end
+				if cycle % 5 == 0 then
+					dismissErrorPopups()
+				end
+			end
+
+			if cycle % 10 == 0 then
+				installHttpWrappers()
+			end
+		end
+		S.autoScanRunning = false
+	end)
+end
+
+local function tryInjectKeyCandidate()
+	autoInjectAllKeys()
+	local bestKey = nil
+	for key, _ in pairs(S.extractedKeys) do
+		if #key > 2 then bestKey = key; break end
+	end
+	if bestKey then
+		logMsg(string.format("[INJECT] Using extracted key: %q", bestKey:sub(1, 60)), Color3.fromRGB(0, 255, 160))
+	else
+		local idx = (S.clicks % #KEY_CANDIDATES) + 1
+		logMsg(string.format("[INJECT] Trying candidate: %q", KEY_CANDIDATES[idx]), Color3.fromRGB(200, 160, 255))
+	end
 end
 
 function onConfirmClick(btn)
@@ -2511,4 +2866,7 @@ UI.runBtn.MouseButton1Click:Connect(function()
 	end)
 end)
 
-logMsg("Ready (v10.9). Made by Vloxd (James Blox) (sub n like). ", Color3.fromRGB(180, 180, 220))
+logMsg("Ready (v11.0 Auto Bypass). Made by Vloxd (James Blox) (sub n like).", Color3.fromRGB(180, 180, 220))
+logMsg("[AUTO-BYPASS] Active! Keys auto-extracted + copied to clipboard", Color3.fromRGB(0, 255, 160))
+logMsg("[AUTO-BYPASS] HTTP rewrites: " .. #BUILTIN_RULES .. " rules loaded", Color3.fromRGB(0, 220, 180))
+logMsg("[AUTO-BYPASS] Paste loadstring and hit Load & Watch - everything is automatic!", Color3.fromRGB(0, 200, 255))
